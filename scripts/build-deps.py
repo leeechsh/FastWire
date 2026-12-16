@@ -257,8 +257,12 @@ else:
     if args.target=='windows-x86_64':
         curl+=['-DCURL_USE_SCHANNEL=OFF']
     curl+=ssl+['-DCURL_USE_OPENSSL=ON']
-    if args.target.startswith(('macos-', 'ios-')): curl+=['-DCURL_USE_SECTRUST=ON']
+    if args.target.startswith(('macos-', 'ios-')): curl+=['-DUSE_APPLE_SECTRUST=ON']
     if args.target.startswith('android-'): curl+=['-DCURL_CA_PATH=/system/etc/security/cacerts']
 cmake('curl',curl)
+if args.target.startswith(('macos-', 'ios-')):
+    config = build/'curl/lib/curl_config.h'
+    if '#define USE_APPLE_SECTRUST 1' not in config.read_text().splitlines():
+        raise SystemExit('curl was built without Apple SecTrust')
 stamp.write_text(json.dumps(fingerprint,indent=2)+'\n')
 print('Dependency prefix:',prefix,flush=True)
