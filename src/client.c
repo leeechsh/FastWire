@@ -697,6 +697,10 @@ typedef struct {
         bool recovering;
     } direct;
     unsigned site_quick, site_low;
+    struct probe_quality {
+        uint64_t updated;
+        unsigned rtt_ms, window, count, misses;
+    } quality;
     /* A node candidate owns its own QUIC socket and sequence space. */
     uint64_t node_grant, node_until, node_pair;
     uint64_t node_pending, node_fast_at; /* Pre-JOIN transport only, never authorizes data. */
@@ -747,6 +751,10 @@ typedef struct {
     char pre_relay[32];
     uint64_t link_deadline;
     uint64_t punch_since;
+    struct access_selection {
+        fp_route_kind current, pending;
+        uint64_t checked, since, hold_until;
+    } selection;
     struct {
         char node[32];
         uint64_t until;
@@ -1062,6 +1070,7 @@ struct fastp2p_client {
     fp_sdwan *sdwan;
     fp_ip_port ip_port;
     bool app_only;
+    bool adaptive_access;
     fp_access_wait_fn access_wait;
 #ifdef _WIN32
     struct fp_win_sdwan_job *sdwan_start_job;
@@ -17910,6 +17919,7 @@ static void mux_move_finish(fastp2p_client *c, tunnel *leg, int slot, uint64_t s
     /* The old proof can bridge the handoff, but a late reply must not
      * extend it. Immediately request a fresh end-to-end proof via MUX. */
     memset(leg->site_checks, 0, sizeof(leg->site_checks));
+    leg->quality = (struct probe_quality){0};
     leg->site_test_next = 0;
     leg->compact_capable = leg->compact_proven = false;
     leg->compact_retry = leg->full_probe_at = 0;
@@ -20077,6 +20087,33 @@ static void native_traffic(tunnel *t, uint64_t now) {
     native_accelerate(t, now);
 }
 
+/* Only the app adapter opts in. A missed challenge is not a media loss
+ * measurement. Consume each nonce once, including out-of-order replies. */
+static void probe_result(struct probe_quality *q, uint64_t now, unsigned rtt_ms) {
+    if (now - q->updated > 2 * NS)
+        *q = (struct probe_quality){0};
+    q->updated = now;
+    if (q->count < 12)
+        ++q->count;
+    else
+        q->misses -= q->window >> 11;
+    q->window = ((q->window << 1) | !rtt_ms) & 0xfff;
+    q->misses += !rtt_ms;
+    if (rtt_ms)
+        q->rtt_ms = q->rtt_ms ? (3 * q->rtt_ms + rtt_ms + 2) / 4 : rtt_ms;
+}
+
+static void expire_probes(tunnel *t, uint64_t now) {
+    for (unsigned i = 0; i < sizeof(t->site_checks) / sizeof(t->site_checks[0]); ++i) {
+        uint64_t sent = t->site_checks[i].sent;
+        if (!sent || now < sent || now - sent < SITE_REPLY_WINDOW)
+            continue;
+        t->site_checks[i].sent = 0;
+        if (now - sent < 2 * NS)
+            probe_result(&t->quality, now, 0);
+    }
+}
+
 /* Called only for authenticated, in-order direct proofs. Count consecutive
  * transmissions, not arrivals: a burst of delayed replies cannot buy time.
  * No clock tick, status request or inbound data can promote a path. */
@@ -20137,6 +20174,8 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
             !fp_equal(t->site_checks[k].nonce, nonce, 32))
             continue;
         t->site_checks[k].sent = 0;
+        if (c->adaptive_access && !upgrade)
+            probe_result(&t->quality, now, now == sent ? 1 : (unsigned)((now - sent + MS - 1) / MS));
         if (sent <= t->site_last_proof)
             return;
         if (upgrade) {
@@ -20144,6 +20183,7 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
             memset(t->site_checks, 0, sizeof(t->site_checks));
             t->site_datagram = true;
             t->direct = (struct direct_health){0};
+            t->quality = (struct probe_quality){0};
             t->site_last_proof = 0;
             t->site_quick = t->site_low = 0;
             t->site_test_next = t->site_verified_until = 0;
@@ -20184,7 +20224,7 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
         uint64_t lease = SITE_NATIVE_LEASE;
         if (t->site_active_until > now && t->site_quick >= 4)
             lease = t->site_low >= 4 ? SITE_BUSY_LEASE : SITE_WAN_LEASE;
-        if (!t->relay_wait && !t->node_grant)
+        if (!t->relay_wait && !t->node_grant && !c->adaptive_access)
             lease = direct_lease(t, t->site_checks[k].sequence, sent, now, lease);
         t->site_verified_until = sent + lease;
         native_accelerate(t, now);
@@ -20247,6 +20287,8 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
             if (!verify)
                 continue;
         }
+        if (c->adaptive_access)
+            expire_probes(t, now);
         unsigned k = t->site_cursor++ % (sizeof(t->site_checks) / sizeof(t->site_checks[0]));
         t->site_checks[k].sequence = t->site_cursor;
         uint8_t *nonce = t->site_checks[k].nonce;
@@ -20284,11 +20326,95 @@ static bool mesh_native_allowed(const fastp2p_client *c, const tunnel *t) {
            (c->sdwan && c->sdwan->central);
 }
 
+/* A score is a preference, never proof or authority. Require four outcomes
+ * and forgive a single missed challenge. Zero denotes insufficient data. */
+static unsigned probe_cost(const struct probe_quality *q, uint64_t now) {
+    if (q->count < 4 || !q->rtt_ms || now - q->updated > 2 * NS)
+        return 0;
+    return q->rtt_ms + (q->misses > 1 ? 480 * q->misses / q->count : 0);
+}
+
+static void select_access(struct access_selection *s, uint64_t now,
+                          const bool ready[FP_ROUTE_COUNT], const unsigned cost[FP_ROUTE_COUNT]) {
+    const fp_route_kind order[] = {FP_ROUTE_DIRECT, FP_ROUTE_NODE, FP_ROUTE_SITE};
+    fp_route_kind best = FP_ROUTE_NONE;
+    for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); ++i) {
+        fp_route_kind k = order[i];
+        if (!ready[k])
+            continue;
+        unsigned margin = best == FP_ROUTE_DIRECT ? 40 : 20;
+        if (s->current == k)
+            margin -= 15;
+        if (!best || (cost[k] && cost[best] && cost[k] + margin < cost[best]))
+            best = k;
+    }
+    if (!s->checked || now - s->checked > 2 * NS || !ready[s->current]) {
+        /* No hold on startup, after idle or when the incumbent expires. */
+        *s = (struct access_selection){.current = best, .checked = now};
+        return;
+    }
+    s->checked = now;
+    if (best == s->current) {
+        s->pending = FP_ROUTE_NONE;
+    } else if (s->pending != best) {
+        s->pending = best;
+        s->since = now;
+    } else if (now >= s->since + (best == FP_ROUTE_DIRECT ? 1000 : 500) * MS &&
+               now >= s->hold_until) {
+        s->current = best;
+        s->pending = FP_ROUTE_NONE;
+        s->hold_until = now + 1500 * MS;
+    }
+}
+
+/* Sample only active destinations. UI snapshots never change the decision. */
+static void update_access_route(fastp2p_client *c, int owner, app *a, uint64_t now) {
+    if (!c->adaptive_access || !c->site_mesh || c->sdwan->central ||
+        (a->selection.checked && now - a->selection.checked < 100 * MS))
+        return;
+    const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
+    bool direct = t && tunnel_ready(t) && !t->relay_wait && t->site_verified_until > now;
+    int node = node_selected(c, owner, NULL, now);
+    bool site = fp_site_mesh_ready(c->site_mesh, c->sdwan, owner, now);
+    bool ready[FP_ROUTE_COUNT] = {
+        [FP_ROUTE_DIRECT] = direct, [FP_ROUTE_NODE] = node >= 0, [FP_ROUTE_SITE] = site
+    };
+    unsigned cost[FP_ROUTE_COUNT] = {0};
+    if (direct)
+        cost[FP_ROUTE_DIRECT] = probe_cost(&t->quality, now);
+    /* A fresh proof can rescue a broken relay immediately. While the
+     * incumbent is healthy, wait for measured, repeatable direct delivery.
+     * A missing cost used to win merely because direct was first in order. */
+    fp_route_kind current = a->selection.current;
+    if (direct && (current == FP_ROUTE_SITE || current == FP_ROUTE_NODE) &&
+        ready[current] && now - a->selection.checked <= 2 * NS &&
+        (!cost[FP_ROUTE_DIRECT] || (t->quality.window & 7)))
+        ready[FP_ROUTE_DIRECT] = false;
+    if (node >= 0)
+        cost[FP_ROUTE_NODE] = probe_cost(&c->tunnels[node].quality, now);
+    if (site)
+        cost[FP_ROUTE_SITE] = fp_site_rtt_ms(fp_site_mesh_selected(c->site_mesh, owner, now),
+                                             op_node_id(c->sdwan->peers[owner].node), now);
+    select_access(&a->selection, now, ready, cost);
+}
+
 static mesh_choice mesh_choose(const fastp2p_client *c, int owner, const app *a, uint64_t now) {
     const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
     bool ready = t && tunnel_ready(t);
     fp_route_kind native = ready && mesh_native_allowed(c, t) ? native_kind(t) : FP_ROUTE_NONE;
     bool direct = ready && !t->relay_wait && preferred_proof(t, now);
+    /* Revalidate even during hold-down. Never cache a grant or tunnel index. */
+    if (c->adaptive_access && c->site_mesh && !c->sdwan->central &&
+        now - a->selection.checked <= 2 * NS) {
+        if (a->selection.current == FP_ROUTE_SITE &&
+            fp_site_mesh_ready(c->site_mesh, c->sdwan, owner, now))
+            return (mesh_choice){t, -1, FP_ROUTE_SITE};
+        if (a->selection.current == FP_ROUTE_NODE) {
+            int ri = node_selected(c, owner, NULL, now);
+            if (ri >= 0)
+                return (mesh_choice){t, ri, FP_ROUTE_NODE};
+        }
+    }
     /* Keep grant and site lookups off the verified direct fast path. */
     int node = c->site_mesh && !direct ? node_selected(c, owner, NULL, now) : -1;
     bool site = c->site_mesh && !direct && node < 0 && site_preferred(c, owner, t, now);
@@ -20321,6 +20447,7 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
     app *a = &c->apps[state->peers[owner].app_index];
     uint64_t now = mono();
     node_activity(c, owner, now);
+    update_access_route(c, owner, a, now);
     mesh_choice choice = mesh_choose(c, owner, a, now);
     if (c->site_mesh) {
         const tunnel *native = choice.native;
@@ -20406,7 +20533,7 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
     }
 }
 
-static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_headroom,
+static void sdwan_receive(fastp2p_client *c, tunnel *t, uint8_t *frame_headroom,
                           uint8_t *packet, size_t length) {
     fp_sdwan *state = c->sdwan;
     if (!mesh_native_allowed(c, t)) {
@@ -20436,7 +20563,15 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_hea
     ++state->rx_from_peer;
     if (route.to == FP_SDWAN_LOCAL) {
         if (!state->central) {
-            node_activity(c, incoming, mono());
+            uint64_t now = mono();
+            node_activity(c, incoming, now);
+            /* Incoming video prompts a reverse check, never a direct lease.
+             * Bound retries even when every frame arrives on this leg. */
+            if (c->adaptive_access && !t->relay_wait) {
+                native_traffic(t, now);
+                if (t->site_verified_until <= now && t->site_test_next > now + 100 * MS)
+                    t->site_test_next = now + 100 * MS;
+            }
             fp_route_received(&state->peers[incoming].traffic, native_kind(t), length);
         }
         ip_deliver_local(c, packet, length);
@@ -27735,6 +27870,12 @@ static bool direct_backoff(fastp2p_client *c, int ai, uint64_t now) {
         fp_sdwan_peer *peer = &s->peers[i];
         if (peer->app_index != ai || peer->retry_after <= now)
             continue;
+        /* A local interactive sender may try again after five seconds.
+         * Preserve the idle backoff, low-power policy and the global pause. */
+        uint64_t active = c->apps[ai].selection.checked;
+        if (c->adaptive_access && !(c->mobile.flags & FASTP2P_MOBILE_LOW_POWER) &&
+            active && now - active <= 2 * NS && now >= peer->last_timeout + 5 * NS)
+            return false;
         if (fp_site_mesh_ready(c->site_mesh, s, (int)i, now) || node_selected(c, (int)i, NULL, now) >= 0)
             return true;
         peer->retry_after = 0;
@@ -32640,11 +32781,33 @@ int fp_access_connected(op_socket fd) {
     return connect_ready(fd);
 }
 
+/* Local, bounded hint for an app about to use an approved mesh peer.
+ * No traffic is generated here. node_tick owns pairing, quotas and retries. */
+int fp_access_prepare_relay(fastp2p_client *c, const char *peer) {
+    if (!c || !peer || !*peer || c->stepping || c->in_callback || !c->app_only ||
+        !ip_ready(c) || !c->login_ok || !c->node_use || !c->site_mesh ||
+        c->sdwan->central || c->sdwan->no_relay || c->relay_provider == c->node_id ||
+        op_node_id(peer) == c->relay_provider)
+        return -1;
+    uint64_t now = mono();
+    for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
+        if (strcmp(peer, c->sdwan->peers[i].node))
+            continue;
+        if (c->sdwan->peers[i].app_index < 0 ||
+            !fp_site_mesh_grant(c->site_mesh, c->sdwan, (int)i, now))
+            return -1;
+        node_activity(c, (int)i, now);
+        return 0;
+    }
+    return -1;
+}
+
 int fp_access_bind(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
                    fastp2p_ip_write_fn write_ip, fp_access_wait_fn wait, void *user) {
     int rc = fastp2p_client_set_ip_io(c, read_ip, write_ip, user);
     if (!rc) {
         c->app_only = true;
+        c->adaptive_access = !strcmp(c->display_app, "FastRemote");
         c->access_wait = wait;
         c->auto_port_mapping = 0;
     }
@@ -34698,6 +34861,7 @@ const char *fp_ui_node_maintenance(fastp2p_client *c, const char *peer, const ch
             t->mux.pause = now + (!strcmp(action, "drain5") ? 5 : 12) * NS;
             t->site_verified_until = 0;
             memset(t->site_checks, 0, sizeof(t->site_checks));
+            t->quality = (struct probe_quality){0};
             node_event(c, t, 0, FP_NR_RETRY, "local_drain");
             return NULL;
         }
@@ -34815,6 +34979,25 @@ static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p,
     json_object *o = json_object_new_object();
     json_object_object_add(p, "traffic", o);
     json_object_object_add(o, "preferred", json_object_new_string(fp_route_name(next)));
+    if (c->adaptive_access && c->site_mesh && next == FP_ROUTE_SITE) {
+        unsigned ms = fp_site_rtt_ms(fp_site_mesh_selected(c->site_mesh, (int)i, now),
+                                     op_node_id(peer->node), now);
+        if (ms)
+            json_object_object_add(o, "siteRttMs", json_object_new_int(ms));
+    }
+    if (c->adaptive_access && ai >= 0 && ai < NA && c->apps[ai].synced &&
+        c->apps[ai].tunnel_index >= 0) {
+        const tunnel *t = &c->tunnels[c->apps[ai].tunnel_index];
+        const struct probe_quality *q = &t->quality;
+        if (tunnel_ready(t) && !t->relay_wait && q->count && now - q->updated <= 2 * NS) {
+            json_object *quality = json_object_new_object();
+            json_object_object_add(o, "directProbe", quality);
+            if (t->site_verified_until > now && q->rtt_ms)
+                json_object_object_add(quality, "rttMs", json_object_new_int(q->rtt_ms));
+            json_object_object_add(quality, "samples", json_object_new_int(q->count));
+            json_object_object_add(quality, "timeouts", json_object_new_int(q->misses));
+        }
+    }
     const char *site = NULL;
     if (!site_allowed(c))
         site = "policy";
