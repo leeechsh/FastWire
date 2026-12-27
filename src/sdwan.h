@@ -52,6 +52,7 @@ typedef struct {
     const char *last_failure; /* allowlisted category, never a raw error */
     fp_node_demand demand;
     uint64_t retry_after, last_timeout;
+    uint64_t punch_started, traffic_until, tcp_retry_after, spray_retry_after;
     unsigned timeout_streak;
 } fp_sdwan_peer;
 

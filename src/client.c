@@ -1,4 +1,7 @@
 #include "platform.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "fastp2p.h"
 #include "update.h"
 #ifdef FASTP2P_GITHUB_UPDATE
@@ -1178,6 +1181,7 @@ static int linux_conntrack_over_pct(const fastp2p_client *, unsigned);
 static int same_host(const op_addr *, const op_addr *);
 static int peer_host_matches(const op_addr *, const op_addr *);
 static uint64_t app_retry_delay(unsigned);
+static uint64_t mesh_round_pause(fastp2p_client *, int, uint64_t, uint64_t);
 static uint64_t app_absent_retry_delay(unsigned);
 static void remember_known_v4_egress(fastp2p_client *, const op_addr *);
 static void remember_known_v4_egress_text(fastp2p_client *, const char *);
@@ -3691,7 +3695,11 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                 c->apps[i].retry = mono() + app_absent_retry_delay(c->apps[i].peer_absent_streak);
             } else {
                 ++c->apps[i].fail_rounds;
-                c->apps[i].retry = mono() + app_retry_delay(c->apps[i].fail_rounds);
+                uint64_t at = mono();
+                uint64_t delay = app_retry_delay(c->apps[i].fail_rounds);
+                if (!t->lan && !t->relay_wait && !was_synced && t->initiator)
+                    delay = mesh_round_pause(c, i, at, delay);
+                c->apps[i].retry = at + delay;
             }
             if (failed_relay[0] && c->apps[i].local && !was_synced) {
                 app *a = &c->apps[i];
@@ -18290,9 +18298,64 @@ static bool node_alternative(const fastp2p_client *c, unsigned i, uint64_t now) 
     return fp_site_mesh_ready(c->site_mesh, s, (int)i, now);
 }
 
+/* Time between completed attempts, not a timer for overlapping punches.
+ * Only desktop Mesh uses the short schedule. Keep transport safety gates
+ * independent of activity and of the legacy relay-directory negative cache. */
+static bool adaptive_mesh(const fastp2p_client *c) {
+#if defined(__ANDROID__) || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    (void)c;
+    return false;
+#else
+    return !c->embedded && c->sdwan && !c->sdwan->central && c->site_mesh && !c->force_relay;
+#endif
+}
+
+static void reset_punch_retry(fp_sdwan_peer *p) {
+    p->retry_after = p->last_timeout = p->punch_started = 0;
+    p->timeout_streak = 0;
+}
+
+static uint64_t mesh_retry_delay(fp_sdwan_peer *p, uint64_t now) {
+    if (!p->punch_started)
+        p->punch_started = now;
+    uint64_t age = now >= p->punch_started ? now - p->punch_started : 0;
+    if (age < 30 * NS)
+        return NS;
+    if (now < p->traffic_until)
+        return 2 * NS;
+    return age < 600 * NS ? 10 * NS : 15 * NS;
+}
+
+static fp_sdwan_peer *relayed_peer(fastp2p_client *c, int ai, uint64_t now) {
+    if (!adaptive_mesh(c) || !c->apps[ai].sdwan || c->apps[ai].relay_node[0])
+        return NULL;
+    for (unsigned i = 0; i < c->sdwan->peer_count; ++i)
+        if (c->sdwan->peers[i].app_index == ai &&
+            (node_selected(c, (int)i, NULL, now) >= 0 ||
+             fp_site_mesh_ready(c->site_mesh, c->sdwan, (int)i, now)))
+            return &c->sdwan->peers[i];
+    return NULL;
+}
+
+static uint64_t mesh_round_pause(fastp2p_client *c, int ai, uint64_t now, uint64_t fallback) {
+    fp_sdwan_peer *p = relayed_peer(c, ai, now);
+    if (!p)
+        return fallback;
+    p->retry_after = now + mesh_retry_delay(p, now);
+    return NS; /* recheck the alternative each second */
+}
+
 static void node_activity(fastp2p_client *c, int i, uint64_t now) {
     fp_sdwan *s = c->sdwan;
-    if (!s || s->central || i < 0 || (unsigned)i >= s->peer_count || !c->node_use)
+    if (!s || s->central || i < 0 || (unsigned)i >= s->peer_count)
+        return;
+    fp_sdwan_peer *p = &s->peers[i];
+    if (adaptive_mesh(c)) {
+        if (now >= p->traffic_until && p->retry_after > now)
+            p->retry_after = now;
+        p->traffic_until = now + FP_NODE_WARM_NS;
+    }
+    if (!c->node_use)
         return;
     if (fp_node_touch(&s->peers[i].demand, now) && op_node_id(s->peers[i].node) != c->relay_provider) {
         ++c->node_wakes;
@@ -20048,7 +20111,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                     a->ipv4_retry = 0;
                     a->ipv6_retry = 0;
                     a->sdwan_tcp_fallback = 1;
-                    a->retry = now_m + ladder;
+                    a->retry = now_m + mesh_round_pause(c, target, now_m, ladder);
                 } else {
                     a->retry = a->relay_cooldown_until;
                 }
@@ -20163,8 +20226,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 for (unsigned i = 0; i < c->sdwan->peer_count; ++i)
                     if (!strcmp(c->sdwan->peers[i].node, on_node)) {
                         c->sync_until = now_on + 4 * NS;
-                        c->sdwan->peers[i].retry_after = 0;
-                        c->sdwan->peers[i].timeout_streak = 0;
+                        reset_punch_retry(&c->sdwan->peers[i]);
                     }
             for (int i = 0; i < NA; ++i) {
                 app *a = &c->apps[i];
@@ -20444,8 +20506,7 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
                 for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
                     fp_sdwan_peer *peer = &c->sdwan->peers[i];
                     if (!strcmp(peer->node, t->peer)) {
-                        peer->timeout_streak = 0;
-                        peer->retry_after = peer->last_timeout = 0;
+                        reset_punch_retry(peer);
                     }
                 }
             }
@@ -26213,6 +26274,13 @@ static void direct_timeout(fastp2p_client *c, const tunnel *t, uint64_t now) {
         if (strcmp(peer->node, t->peer))
             continue;
         ++c->direct_timeouts;
+        if (adaptive_mesh(c)) {
+            peer->retry_after = now + mesh_retry_delay(peer, now);
+            if (t->transport == FASTP2P_TRANSPORT_QUIC &&
+                (t->udp_tx_total >= 4000u || t->sym_escalated || t->udp_pool_blade_count))
+                peer->spray_retry_after = now + 30 * NS;
+            break;
+        }
         if (now > peer->last_timeout + 120 * NS)
             peer->timeout_streak = 0;
         peer->last_timeout = now;
@@ -28348,7 +28416,7 @@ static bool direct_backoff(fastp2p_client *c, int ai, uint64_t now) {
         return false;
     for (unsigned i = 0; i < s->peer_count; ++i) {
         fp_sdwan_peer *peer = &s->peers[i];
-        if (peer->app_index != ai || peer->retry_after <= now)
+        if (peer->app_index != ai || (peer->retry_after <= now && peer->spray_retry_after <= now))
             continue;
         if (fp_site_mesh_ready(c->site_mesh, s, (int)i, now) || node_selected(c, (int)i, NULL, now) >= 0)
             return true;
@@ -28453,6 +28521,7 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                     }
                 }
                 if (!in_progress) {
+                    fp_sdwan_peer *background = relayed_peer(c, i, now);
                     if (c->ws && c->ws_connected && !c->force_relay && !a->attempts &&
                         !a->udp_reverse6_retry && !a->lan_tried &&
                         !a->peer_observed_ipv4 && !a->peer_lan[0] && !a->peer_lan6[0]) {
@@ -28489,6 +28558,15 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                    !c->force_relay
                                        ? lan_punch_possible(c, a)
                                        : LAN_NONE;
+                    /* A live mesh relay needs no legacy directory request.
+                     * The previous attempt already paid the per-peer delay. */
+                    if (background && !no_common_family && a->attempts >= PUBLIC_PUNCH_ROUNDS) {
+                        a->attempts = 0;
+                        a->lan_tried = a->lan_retry_attempt = 0;
+                        a->udp_direct_tried = a->udp_reverse6_retry = 0;
+                        a->ipv4_retry = a->ipv6_retry = 0;
+                        a->sdwan_tcp_fallback = 1;
+                    }
                     if (lan_kind) {
                         ti = app_tunnel(c, a, a->peer, a->transport);
                         if (ti >= 0) {
@@ -28520,7 +28598,7 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                           : a->relay_empty_streak == 2u ? 15 * NS
                                           : a->relay_empty_streak == 3u ? 30 * NS
                                                                         : 60 * NS;
-                        next_retry = now + pause_ns;
+                        next_retry = now + mesh_round_pause(c, i, now, pause_ns);
                     } else if ((a->relay_node[0] && !a->no_relay) || a->attempts >= PUBLIC_PUNCH_ROUNDS ||
                                c->force_relay) {
                         a->session = random_id();
@@ -28599,7 +28677,7 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                 json_object_put(j);
                             }
                         }
-                    } else if (a->punch_since && now - a->punch_since >= 60 * NS) {
+                    } else if (a->punch_since && now - a->punch_since >= 60 * NS && !background) {
                         emit(c, FASTP2P_EVENT_TUNNEL, a->id, 0,
                              "direct attempts for a minute without a tunnel; pausing 10 s");
                         a->punch_since = now;
@@ -28628,6 +28706,7 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                                           tcp_nat_level(c) > 0);
                         if (a->sdwan && a->transport == FASTP2P_TRANSPORT_QUIC &&
                             !a->ipv4_retry && !a->ipv6_retry && !a->udp_reverse6_retry &&
+                            (!background || now >= background->tcp_retry_after) &&
                             ((a->attempts == 2 && tcp_stable_ok) ||
                              (a->sdwan_tcp_fallback && tcp_any_ok)) &&
                             fastp2p_env_enabled("FASTP2P_SDWAN_TCP_FALLBACK", 1)) {
@@ -28654,6 +28733,10 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                         } else {
                             ti = app_tunnel(c, a, a->peer, dial_transport);
                             if (ti >= 0) {
+                                if (background && !background->punch_started)
+                                    background->punch_started = now;
+                                if (background && dial_transport == FASTP2P_TRANSPORT_TCP)
+                                    background->tcp_retry_after = now + 30 * NS;
                                 ++a->attempts;
                                 if (a->ipv4_retry) {
                                     c->tunnels[ti].ipv4_only = 1;
@@ -31716,6 +31799,12 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         return;
     }
     if (why) {
+        if (adaptive_mesh(c))
+            for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
+                fp_sdwan_peer *p = &c->sdwan->peers[i];
+                reset_punch_retry(p);
+                p->tcp_retry_after = p->spray_retry_after = 0;
+            }
         c->relay_neg_cache_until = 0;
         c->relay_neg_cache_streak = 0;
         for (int i = 0; i < NA; ++i) {
