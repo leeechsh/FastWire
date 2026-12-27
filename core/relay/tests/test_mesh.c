@@ -1022,7 +1022,12 @@ int main(int argc,char **argv) {
             ++seq;
         }
 #endif
-        if(seq==9 && !done) done=now+500*MS;
+        if (seq == 9 && !done) {
+            /* The normal five-second report may fall after teardown. Let the
+             * next step pump the final echo and report both directions. */
+            lab->sdwan_report_at = 0;
+            done = now + 500 * MS;
+        }
         if(done && now>=done) break;
     }
     fprintf(stderr,"%s login=%d site=%d echoes=%u tx=%llu rx=%llu\n",lab->node,lab->login_ok,
