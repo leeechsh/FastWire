@@ -1,5 +1,5 @@
-"""A token saved by an earlier version for the built-in gateway is dropped once
-the update is confirmed. Every profile here is told not to connect, so nothing
+"""The built-in gateway takes accounts only. A token saved for it without an
+account is dropped once the update is confirmed, and no new one is taken. Every profile here is told not to connect, so nothing
 reaches a gateway."""
 import hashlib
 import json
@@ -86,11 +86,28 @@ with tempfile.TemporaryDirectory(prefix='fpret-', dir='/tmp') as d:
         assert TOKEN not in path.read_text()
         assert not json.loads(Path(f'{path}.ui-state').read_text())['connect']
         assert not req('connect')['ok']
-        # A token given to this version is a choice, and stays.
-        reply = req('configure', host=HOST, port=PORT, token=TOKEN)
+        # The built-in gateway takes no token from this version, typed or kept.
+        before = path.read_text()
+        for host in [HOST, HOST.upper()]:
+            reply = req('configure', host=host, port=PORT, token=TOKEN)
+            assert not reply['ok'] and '只能用账号登录' in reply['error'], reply
+        reply = req('configure', host=HOST, port=PORT, token='')
+        assert not reply['ok'] and '只能用账号登录' in reply['error'], reply
+        assert path.read_text() == before
+        # An account login brings its token along.
+        who = {'site': 'https://login.example.com', 'provider': 'microsoft', 'label': 'Ada'}
+        reply = req('configure', host=HOST, port=PORT, token=TOKEN, node='probeLab', account=who)
         assert reply['ok'], reply
         stop(); start(); time.sleep(1.5)
         assert status()['configured'] and not status()['signedOut'] and saved()['network']['Token'] == TOKEN
+        assert saved()['account']['label'] == 'Ada' and 'tokenLogin' not in saved()
+        stop()
+
+        # 0.5.0 kept a token typed into it. Now it goes too.
+        profile(tokenLogin=True)
+        start()
+        until(signed_out, 'a token typed into 0.5.0 stayed')
+        assert 'Token' not in saved()['network'] and 'tokenLogin' not in saved()
         stop()
 
         # While either updater may still undo the update, the token stays.
@@ -112,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix='fpret-', dir='/tmp') as d:
             start(); time.sleep(1.5)
             assert status()['configured'] and path.read_text() == before, kept
             stop()
-        print('PASS saved tokens of the built-in gateway are retired once, after the update')
+        print('PASS the built-in gateway takes no token; saved ones are retired once, after the update')
     finally:
         if service and service.poll() is None:
             stop()

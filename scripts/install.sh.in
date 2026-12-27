@@ -32,12 +32,20 @@ tag_newer() {
     exit 1 }'
 }
 
+# host[:port] as host:port in lower case, for comparing gateways.
+gateway_address() {
+  local a
+  a=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$a" in *:*) ;; *) a=$a:27183 ;; esac
+  printf '%s' "$a"
+}
+
 usage() {
   cat <<'EOF'
 用法: curl -fsSL '<安装脚本地址>' | bash -s -- [选项]
 默认安装后用 Microsoft 账号登录，不需要接入码。
   --server <主机[:端口]>  改用自建网关，会在终端询问接入码（Token）
-  --token <16 位数字>     直接指定接入码。建议省略，按提示隐藏输入
+  --token <16 位数字>     直接指定自建网关的接入码。建议省略，按提示隐藏输入
   --no-prompt            不在终端询问，只安装，稍后再登录
   --no-connect           只保存配置，不连接
   --mode auto|tun|no-tun  Linux 接入模式，默认 auto，TUN 不可用时使用本机 SOCKS5
@@ -182,6 +190,11 @@ main() {
   [ -z "$token" ] || valid_token "$token" || fail '接入码需要 16 位数字，首位不能为 0'
   if [[ "$server" =~ ^[[:space:]]*[0-9]{16}([[:space:]]|:|$) ]]; then
     fail '--server 只接受网关地址。请去掉该参数，在接入码提示处粘贴 16 位数字。'
+  fi
+  # The built-in gateway signs devices in with accounts. Tokens are for self-hosted ones.
+  if [ "$(gateway_address "${server:-$default_server}")" = "$(gateway_address "$default_server")" ]; then
+    [ -z "$token" ] || fail '内置网关只能用账号登录，不再接受接入码：去掉 --token，装好后用 Microsoft 账号登录。--token 只用于 --server 指定的自建网关'
+    chosen=0
   fi
 
   local arch

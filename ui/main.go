@@ -239,7 +239,7 @@ func canEdit(s control.Status) bool {
 }
 
 // settings leads with the account login. The gateway and Token form stays one
-// click away for self-hosted gateways.
+// click away for self-hosted gateways; the built-in gateway takes no token.
 func settings(cx *core.Scope, m *model) core.Node {
 	manual := core.NewSignal(cx, false)
 	return core.Show{When: manual.Get,
@@ -261,7 +261,7 @@ func accountSettings(m *model, useToken func()) core.Node {
 			Else: func(*core.Scope) core.Node {
 				return buttonRow(
 					button("login", primary, lucide.LogIn(), label("使用 Microsoft 登录"), func() { m.signIn(login.DefaultProvider) }),
-					button("use-token", secondary, lucide.KeyRound(), label("使用 Token"), useToken),
+					button("use-token", secondary, lucide.KeyRound(), label("使用自建网关"), useToken),
 				)
 			}},
 	)
@@ -327,7 +327,7 @@ func tokenSettings(cx *core.Scope, m *model, useAccount func()) core.Node {
 	edited := false
 	cx.Effect(func() {
 		s := m.state.Get()
-		if !edited && s.Host != "" {
+		if !edited && s.Host != "" && !builtinGateway(s.Host, s.Port) {
 			addr.Set(net.JoinHostPort(s.Host, strconv.Itoa(s.Port)))
 		}
 	})
@@ -338,6 +338,10 @@ func tokenSettings(cx *core.Scope, m *model, useAccount func()) core.Node {
 			m.notice.Set("请输入主机和端口，例如 vpn.example.com:27183")
 			return
 		}
+		if builtinGateway(h, n) {
+			m.notice.Set(accountOnly)
+			return
+		}
 		k := key.Get()
 		if k != "" && (len(k) != 16 || k[0] == '0' || strings.Trim(k, "0123456789") != "") {
 			m.notice.Set("Token 需要 16 位十进制数字，首位不能为零")
@@ -346,14 +350,14 @@ func tokenSettings(cx *core.Scope, m *model, useAccount func()) core.Node {
 		m.send(cx, control.Request{Op: "configure", Host: h, Port: n, Token: k}, func() { key.Set(""); edited = false })
 	}
 	return card(
-		cardTitle(lucide.Server(), label("网关")),
+		cardTitle(lucide.Server(), label("自建网关")),
 		core.View{Class: stackField, Children: []core.Node{
 			text("服务器地址（主机:端口）", noteText),
 			core.Input{TestID: "server", Value: addr.Get, OnChange: func(v string) { edited = true; addr.Set(v) }, Placeholder: "vpn.example.com:27183", NoAutoCorrect: true, Class: inputLook, MaxLength: 258},
 		}},
 		core.View{Class: stackField, Children: []core.Node{
 			liveText(func() string {
-				if m.state.Get().Configured {
+				if s := m.state.Get(); s.Configured && !builtinGateway(s.Host, s.Port) {
 					return "Token 已设置，同一服务器可留空"
 				}
 				return "Token"

@@ -106,6 +106,16 @@ func TestCLI(t *testing.T) {
 	if code, _, _ = run(t, "", "configure"); code == 0 {
 		t.Fatal("missing server accepted")
 	}
+	// The built-in gateway takes accounts only: no token is even read.
+	before := len(*got)
+	for _, server := range []string{"fastpeer.cslee.cc", "FastPeer.cslee.cc:27183"} {
+		if code, _, errs = run(t, token+"\n", "configure", "--server", server, "--token-stdin"); code == 0 || !strings.Contains(errs, "只能用账号登录") || !strings.Contains(errs, "login") {
+			t.Fatalf("%s: %d %q", server, code, errs)
+		}
+	}
+	if len(*got) != before {
+		t.Fatalf("asked the service: %+v", (*got)[before:])
+	}
 	code, out, _ = run(t, "", "connect", "--wait", "3")
 	if code != 0 || !strings.Contains(out, "已登录网关 · lab-node") || !strings.Contains(out, "peer-a  10.1.1.2  ·  直连") {
 		t.Fatalf("%d %q", code, out)

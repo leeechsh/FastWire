@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +26,14 @@ const (
 	defaultLoginSite    = "https://fastremote.cslee.cc"
 	defaultLoginGateway = "fastpeer.cslee.cc:27183"
 )
+
+// accountOnly is the refusal for a token at the built-in gateway, which signs
+// devices in with accounts. The service refuses it too.
+const accountOnly = "内置网关只能用账号登录，Token 只用于自建网关"
+
+func builtinGateway(host string, port int) bool {
+	return strings.EqualFold(net.JoinHostPort(host, strconv.Itoa(port)), defaultLoginGateway)
+}
 
 func loginSite() string {
 	if v := os.Getenv("FASTPEER_LOGIN_URL"); v != "" {

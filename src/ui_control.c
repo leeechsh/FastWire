@@ -101,9 +101,11 @@ static int persist(const char *path, json_object *o) {
 }
 static void remember_apps(json_object *apps);
 static json_object *account; /* who signed this device in, if anyone */
-/* The built-in gateway takes accounts now. A token saved for it by an earlier
- * version is dropped once, and the device waits to be signed in. */
-#define TOKEN_CHOSEN "tokenLogin" /* in the profile: joined with a token since then */
+/* The built-in gateway takes accounts only. A token saved for it without an
+ * account, by an earlier version or typed into 0.5.0, is dropped once, and the
+ * device waits to be signed in. Tokens stay for other gateways. */
+#define TOKEN_CHOSEN "tokenLogin" /* written by 0.5.0, which kept such a token */
+#define ACCOUNT_ONLY "内置网关只能用账号登录，Token 只用于自建网关"
 static int outdated;
 static uint64_t next_retire;
 static void metadata(json_object *root) {
@@ -117,8 +119,7 @@ static void metadata(json_object *root) {
     if (!port)
         port = 27183;
     configured = host[0] && t && json_object_get_uint64(t) != 0;
-    outdated = configured && !account && !json_object_get_boolean(get(root, TOKEN_CHOSEN)) &&
-               fastp2p_builtin_ca(host, (unsigned)port) != NULL;
+    outdated = configured && !account && fastp2p_builtin_ca(host, (unsigned)port) != NULL;
 }
 /* Local preferences live beside connection intent, outside gateway sync. */
 static json_object *mesh_apps;
@@ -621,6 +622,9 @@ static const char *configure(json_object *q) {
     json_object *n = get(root, "network");
     int old_port=json_object_get_int(get(n,"ServerPort"));
     int changed=strcmp(str(n,"ServerHost"),h) || num!=(old_port?old_port:27183);
+    if (!who && fastp2p_builtin_ca(h, (unsigned)num) && (*t || changed || !get(root, "account"))) {
+        json_object_put(root);return ACCOUNT_ONLY;
+    }
     if (!*t && (changed || !json_object_get_uint64(get(n,"Token")))) {
         json_object_put(root);return "请为此服务器输入 Token";
     }
@@ -646,8 +650,6 @@ static const char *configure(json_object *q) {
             forget_network(root);
         json_object_object_del(root, "account");
         json_object_object_del(root, TOKEN_CHOSEN);
-        if (!who)
-            json_object_object_add(root, TOKEN_CHOSEN, json_object_new_boolean(1));
     }
     if (who) {
         json_object *a = json_object_new_object();

@@ -22,6 +22,7 @@ from render_installer import render  # noqa: E402
 
 TAG = 'fastp2p-client-v2.0.204-cslee.9'
 UI_VERSION = (Path(__file__).resolve().parents[1] / 'ui' / 'VERSION').read_text().strip()
+OWN = ('--server', 'vpn.example.test')  # tokens are for self-hosted gateways
 BASE = 'https://github.com/leeechsh/fastpeer/releases/download/' + TAG
 TARGETS = ['macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-aarch64', 'windows-x86_64']
 CORE = '''#!/bin/sh
@@ -313,15 +314,27 @@ class Installer(unittest.TestCase):
         self.assertIn('--server 只接受网关地址', p.stderr)
         self.assertFalse(self.read('log'))
 
+    def test_builtin_gateway_takes_no_token(self):
+        for server in [(), ('--server', 'FastPeer.cslee.cc'), ('--server', 'fastpeer.cslee.cc:27183')]:
+            p = self.run_script('--token', self.token, *server)
+            self.assertNotEqual(p.returncode, 0, server)
+            self.assertIn('内置网关只能用账号登录', p.stderr)
+            self.assertFalse(self.read('log'))
+        # Named, the built-in gateway is the account login, with no token prompt.
+        p = self.run_script('--server', 'fastpeer.cslee.cc', '--no-prompt')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('configure', self.read('log'))
+        self.assertIn('sudo fastpeer login', p.stdout)
+
     def test_linux_install_with_token(self):
-        p = self.run_script('--token', self.token)
+        p = self.run_script('--token', self.token, *OWN)
         self.assertEqual(p.returncode, 0, p.stderr)
         folder = self.root / 'usr/local/fastpeer'
         self.assertEqual((folder / 'fastpeer-update').read_bytes(), (folder / 'fastpeer').read_bytes())
         self.assertIn(f'fastpeer-{UI_VERSION}-linux-x86_64', p.stdout)
         log = self.read('log')
         for want in ('core --check-sdwan', 'core setup-service', 'ui status',
-                     'ui configure --server fastpeer.cslee.cc:27183 --token-stdin', 'ui connect --wait 30'):
+                     'ui configure --server vpn.example.test --token-stdin', 'ui connect --wait 30'):
             self.assertIn(want, log)
         self.assertEqual(self.read('token').strip(), self.token)
         self.assertNotIn(self.token, self.read('sudo'))  # never a sudo argument
@@ -346,7 +359,7 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.read('current'), 'kept.example:27183')
 
     def test_linux_auto_fallback_and_saved_mode(self):
-        p = self.run_script('--mode', 'auto', '--token', self.token, TUN_ERROR='1')
+        p = self.run_script('--mode', 'auto', '--token', self.token, *OWN, TUN_ERROR='1')
         self.assertEqual(p.returncode, 0, p.stderr)
         log = self.read('log')
         self.assertIn('core --check-sdwan', log)
@@ -371,13 +384,13 @@ class Installer(unittest.TestCase):
         self.assertNotIn('setup-service', self.read('log'))
         for args in [('--mode',), ('--mode', ''), ('--mode', 'wrong'), ('--no-tun', '--mode', 'tun')]:
             self.assertNotEqual(self.run_script(*args).returncode, 0)
-        p = self.run_script('--mode', 'no-tun', '--token', self.token, MODE_ERROR='1')
+        p = self.run_script('--mode', 'no-tun', '--token', self.token, *OWN, MODE_ERROR='1')
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn('ui connect', self.read('log'))
         self.assertNotIn('ui configure', self.read('log'))
 
     def test_linux_explicit_no_tun(self):
-        p = self.run_script('--no-tun', '--token', self.token, '--no-connect', TUN_ERROR='1')
+        p = self.run_script('--no-tun', '--token', self.token, *OWN, '--no-connect', TUN_ERROR='1')
         self.assertEqual(p.returncode, 0, p.stderr)
         log = self.read('log')
         self.assertNotIn('--check-sdwan', log)
@@ -387,7 +400,7 @@ class Installer(unittest.TestCase):
 
     def test_linux_container_without_manager(self):
         (self.root / 'run/systemd/system').rmdir()
-        p = self.run_script('--token', self.token, TUN_ERROR='1')
+        p = self.run_script('--token', self.token, *OWN, TUN_ERROR='1')
         self.assertEqual(p.returncode, 0, p.stderr)
         log = self.read('log')
         self.assertIn('core control', log)
@@ -407,7 +420,7 @@ class Installer(unittest.TestCase):
         self.assertFalse((base / 'user.json').exists())
         self.assertNotIn('core run', self.read('log'))
         (self.dir / 'log').write_text('')
-        p = self.run_script('--user', '--mode', 'no-tun', '--token', self.token, '--no-connect')
+        p = self.run_script('--user', '--mode', 'no-tun', '--token', self.token, *OWN, '--no-connect')
         self.assertNotIn('ui start', self.read('log'))
         self.assertIn('ui --user-setup no-tun 0', self.read('log'))
         self.assertEqual((base / 'fastpeer').stat().st_mode & 0o777, 0o700)
@@ -440,7 +453,7 @@ class Installer(unittest.TestCase):
         self.assertNotEqual(self.run_script(OS='Darwin', TUN_ERROR='1').returncode, 0)
 
     def test_linux_existing_daemon_without_manager(self):
-        self.assertEqual(self.run_script('--token', self.token).returncode, 0)
+        self.assertEqual(self.run_script('--token', self.token, *OWN).returncode, 0)
         (self.root / 'run/systemd/system').rmdir()
         (self.dir / 'log').write_text('')
         p = self.run_script('--no-prompt', CORE_TAG=TAG, TUN_ERROR='1')
@@ -457,11 +470,11 @@ class Installer(unittest.TestCase):
         other = self.dir / 'keep'
         other.write_text('untouched')
         (base / 'user.json').symlink_to(other)
-        self.assertNotEqual(self.run_script('--user', '--no-tun', '--token', self.token).returncode, 0)
+        self.assertNotEqual(self.run_script('--user', '--no-tun', '--token', self.token, *OWN).returncode, 0)
         self.assertEqual(other.read_text(), 'untouched')
 
     def test_interface_only_preserves_service_and_connection_intent(self):
-        self.assertEqual(self.run_script('--token', self.token).returncode, 0)
+        self.assertEqual(self.run_script('--token', self.token, *OWN).returncode, 0)
         # The same or a newer core stays: fastpeer tags come after cslee ones.
         for current in (TAG, 'fastp2p-client-v2.0.204-cslee.12', 'fastpeer-v0.1.1'):
             (self.dir / 'log').write_text('')
@@ -502,12 +515,12 @@ class Installer(unittest.TestCase):
         self.assertIn('保留原来的配置', p.stdout)
         self.assertEqual(self.read('current').strip(), 'vpn.example.test:27183')
         (self.dir / 'log').write_text('')
-        self.assertEqual(self.run_script('--token', self.token).returncode, 0)
+        self.assertEqual(self.run_script('--token', self.token, *OWN).returncode, 0)
         log = self.read('log')
         self.assertLess(log.index('ui disconnect'), log.index('ui configure'))
 
     def test_macos_install(self):
-        p = self.run_script('--token', self.token, OS='Darwin', CPU='x86_64', APPLE_ARM='1')
+        p = self.run_script('--token', self.token, *OWN, OS='Darwin', CPU='x86_64', APPLE_ARM='1')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(f'fastpeer-{UI_VERSION}-macos-arm64', p.stdout)  # Rosetta reports x86_64
         app = self.root / 'Applications/FastPeer.app/Contents/MacOS'
@@ -524,7 +537,7 @@ class Installer(unittest.TestCase):
         log = self.read('log')
         self.assertIn('pkill -x fastpeer', log)
         self.assertIn('core setup-service', log)
-        self.assertIn('ui configure --server fastpeer.cslee.cc:27183 --token-stdin', log)
+        self.assertIn('ui configure --server vpn.example.test --token-stdin', log)
         self.assertIn(f'open {self.root}/Applications/FastPeer.app', log)
         self.assertFalse(self.tui())
         self.assertEqual(self.read('usermod'), '')
@@ -551,7 +564,7 @@ class Installer(unittest.TestCase):
         for args, env in [(('--token',), {}), (('--token', '0123456789012345'), {}), (('--bogus',), {}),
                           ((), {'CPU': 'riscv64'}), ((), {'OS': 'FreeBSD'}), ((), {'CONTROL_ABI': '0'})]:
             self.assertNotEqual(self.run_script(*args, **env).returncode, 0, (args, env))
-        p = self.run_script('--token', self.token, '--package', str(self.pkgs / f'fastpeer-{UI_VERSION}-linux-aarch64.tar.gz'))
+        p = self.run_script('--token', self.token, *OWN, '--package', str(self.pkgs / f'fastpeer-{UI_VERSION}-linux-aarch64.tar.gz'))
         self.assertIn('SHA-256 不符', p.stderr)
         self.assertFalse(self.tui())
         self.assertNotIn('setup-service', self.read('log'))

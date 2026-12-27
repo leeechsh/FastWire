@@ -56,7 +56,7 @@ func TestFormActions(t *testing.T) {
 	}()
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node { return screen(cx, newModel(cx)) }, nsgotest.Size(480, 640))
 	app.WaitUntil(3*time.Second, func() bool { return app.Exists("text:已断开") })
-	// The account login comes first; the Token form is one press away.
+	// The account login comes first; the self-hosted gateway form is one press away.
 	if !app.Exists("text:使用 Microsoft 登录") || app.Exists("id:server") {
 		t.Fatal("the Microsoft login is not the default")
 	}
@@ -65,6 +65,18 @@ func TestFormActions(t *testing.T) {
 	if !app.Exists("text:请输入主机和端口，例如 vpn.example.com:27183") {
 		t.Fatal("address validation not shown")
 	}
+	// The built-in gateway takes accounts only; the service is not asked.
+	app.Type("id:server", "FastPeer.cslee.cc:27183")
+	app.Press("id:save")
+	if !app.Exists("text:" + accountOnly) {
+		t.Fatal("a token for the built-in gateway was not refused")
+	}
+	select {
+	case r := <-requests:
+		t.Fatalf("asked the service: %+v", r)
+	default:
+	}
+	app.Clear("id:server")
 	app.Type("id:server", "localhost:27183")
 	n, err := rand.Int(rand.Reader, big.NewInt(9000000000000000))
 	if err != nil {

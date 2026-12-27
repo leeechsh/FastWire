@@ -30,7 +30,7 @@ var cliCommands = [][2]string{
 	{"update [--check | [--rollback] [--yes]]", "检查或更新核心和界面，或恢复上一版"},
 	{"login [--provider microsoft | google | github | choose] [--site 网址] [--server 主机[:端口]] [--code] [--no-browser]", "用 Microsoft 账号登录（默认）并连接。没有桌面或通过 SSH 使用时，在其他设备上打开显示的网址，再把网页给出的代码粘贴回来，--code 强制使用这种方式。--provider choose 在网站上选择平台；--no-browser 只显示网址，由你在本机的浏览器中打开"},
 	{"logout", "退出账号，本机离开账号下的设备网络，配置的端口转发保留"},
-	{"configure --server 主机[:端口] [--token-stdin]", "设置网关和 Token。默认端口 27183；Token 从标准输入读取，或在终端中输入（不回显）；同一服务器可留空，沿用已保存的 Token"},
+	{"configure --server 主机[:端口] [--token-stdin]", "设置自建网关和 Token（内置网关用 login 登录账号）。默认端口 27183；Token 从标准输入读取，或在终端中输入（不回显）；同一服务器可留空，沿用已保存的 Token"},
 	{"mode [tun | no-tun [--port 1080]] [--reconnect]", "查看或切换接入模式。在线切换需附加 --reconnect，现有连接会中断。无 TUN 开启本机免密 SOCKS5，响应 Mesh Ping 并按网关授权接收入站连接"},
 	{"connect [--wait 秒]", "连接并等待登录网关，默认最多 30 秒"},
 	{"disconnect", "断开，后台服务继续运行"},
@@ -132,6 +132,9 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 		host, port, err := splitServer(*server)
 		if err != nil {
 			return fail(err)
+		}
+		if builtinGateway(host, port) {
+			return fail(fmt.Errorf("%s：运行 %s 用 Microsoft 账号登录", accountOnly, loginCommand()))
 		}
 		// Do not even prompt for a secret when the caller is a viewer.
 		s, err := c.Get(ctx)

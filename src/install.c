@@ -364,8 +364,14 @@ static int install_token(const char *token, const char *token_file, const char *
     json_object_object_get_ex(enrollment, "port", &port_value);
     int port = json_object_get_int(port_value);
     const char *builtin = fastp2p_builtin_ca(host, (unsigned)port);
-    int use_builtin = builtin && !strcmp(builtin, ca);
-    int use_ca_file = *ca && !use_builtin;
+    if (builtin) {
+        /* The built-in gateway signs devices in with accounts; see ui_control.c. */
+        fputs("The FastPeer gateway takes accounts only: sign in with `fastpeer login` or in the "
+              "FastPeer window. Tokens are for self-hosted gateways.\n", stderr);
+        json_object_put(enrollment);
+        return 2;
+    }
+    int use_ca_file = *ca != 0;
     if (use_ca_file) {
         unsigned char digest[32];
         unsigned digest_length;
@@ -413,9 +419,7 @@ static int install_token(const char *token, const char *token_file, const char *
     json_object_object_add(network, "AutoNode", json_object_new_boolean(!node || !*node));
     if (node && *node) json_object_object_add(network, "Node", json_object_new_string(node));
     json_object_object_add(network, "DeviceID", json_object_new_string(identity));
-    if (use_builtin)
-        json_object_object_add(root, "CACertBuiltin", json_object_new_string(fastp2p_builtin_ca_hash()));
-    else if (use_ca_file)
+    if (use_ca_file)
         json_object_object_add(root, "CACertFile", json_object_new_string(ca_path));
     fastp2p_client *client = NULL;
     verification result = {0};
@@ -457,7 +461,6 @@ static int install_token(const char *token, const char *token_file, const char *
         json_object_object_del(saved, "account"); /* the token takes its place */
         json_object_put(root); root = saved;
     }
-    json_object_object_add(root, "tokenLogin", json_object_new_boolean(1)); /* see ui_control.c */
     if(fp_config_validate_json(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN))) {
         fputs("Existing forwarding or network settings are invalid; previous service retained.\n",stderr);goto fail;
     }

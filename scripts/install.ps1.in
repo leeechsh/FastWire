@@ -3,8 +3,8 @@
 # where some UTF-8 bytes read as typographic quotes and break parsing.
 # Run in PowerShell opened with "Run as administrator":
 #   & ([scriptblock]::Create((irm '<this script>')))
-# Sign in with a Microsoft account in the FastPeer window that opens. -Token is
-# for a gateway that hands out tokens. -NoPrompt no longer does anything.
+# Sign in with a Microsoft account in the FastPeer window that opens. The
+# FastPeer gateway takes no tokens: -Token is refused, -NoPrompt does nothing.
 param(
     [string]$Token = '',
     [switch]$NoPrompt,
@@ -41,7 +41,7 @@ function Fail([string]$Message) { throw "FastPeer: $Message" }
 
 # This is a Windows GUI executable. Use explicit pipes and wait for the
 # process itself on Windows PowerShell 5.1 and PowerShell 7 alike.
-function Invoke-Core([string]$Path, [string]$Command, [string]$InstallToken = '', [switch]$ProbeInstalledTag) {
+function Invoke-Core([string]$Path, [string]$Command, [switch]$ProbeInstalledTag) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $Path
     $info.Arguments = $Command
@@ -51,7 +51,6 @@ function Invoke-Core([string]$Path, [string]$Command, [string]$InstallToken = ''
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables.Remove('FASTP2P_INSTALL_TOKEN')
-    if ($InstallToken) { $info.EnvironmentVariables['FASTP2P_INSTALL_TOKEN'] = $InstallToken }
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $info
     try {
@@ -107,7 +106,7 @@ $dir = Join-Path $env:ProgramFiles 'fastpeer'
 $tray = Join-Path $dir 'fastpeer.exe'
 $worker = Join-Path $dir 'fastpeer-update.exe'
 
-if ($Token -and $Token -notmatch '^[1-9][0-9]{15}$') { Fail 'The token is 16 digits and does not start with 0' }
+if ($Token) { Fail 'The FastPeer gateway takes accounts only: leave out -Token and sign in with your Microsoft account in the FastPeer window' }
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $DryRun -and -not $admin) { Fail 'Administrator rights are needed: right-click PowerShell, choose "Run as administrator", then run the command again' }
@@ -223,15 +222,10 @@ try {
             $order = Compare-TagKey $current (Get-TagKey $tag)
             $service = Get-Service -Name fastpeer -ErrorAction SilentlyContinue
             $keepService = $order -gt 0 -or ($order -eq 0 -and $service.Status -eq 'Running')
-            if ($order -gt 0 -and $Token) { Fail 'A newer core is installed. Leave the token empty and configure it in FastPeer.' }
         }
     }
     Stop-Tray
-    if ($Token) {
-        # Verifies the token with the built-in gateway before replacing anything, and
-        # keeps the node identity. The token goes in the environment, not on the command line.
-        [void](Invoke-Core $core 'install --service' $Token)
-    } elseif (-not $keepService) {
+    if (-not $keepService) {
         [void](Invoke-Core $core 'setup-service')
     }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -248,8 +242,8 @@ try {
     Write-Host "  Tray program: $tray (running, in the notification area)"
     Write-Host '  Shortcuts: FastPeer in the Start menu and on the desktop'
     Write-Host '  Standard users can view status and peers without elevation.'
-    if (-not $Token -and -not $keepService) { Write-Host '  Sign in with your Microsoft account in the FastPeer window, unless this computer already did.' }
-    if (-not $Token) { Write-Host '  To change settings, run the tray as administrator or use a FastPeer Operators account.' }
+    if (-not $keepService) { Write-Host '  Sign in with your Microsoft account in the FastPeer window, unless this computer already did.' }
+    Write-Host '  To change settings, run the tray as administrator or use a FastPeer Operators account.'
     Write-Host '  Uninstall: run the install command again with -Uninstall or -Purge'
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
