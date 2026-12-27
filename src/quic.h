@@ -5,6 +5,10 @@
 #include <stdint.h>
 
 typedef struct opq opq;
+
+/* Session tags share the QUIC DATAGRAM space with little-endian tunnel frames. */
+#define OPQ_DG_WHOLE 0x10
+#define OPQ_DG_HALF 0x11
 #define OPQ_DIRECT_ID_LEN 8
 opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
              const char *tls_host);

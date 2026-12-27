@@ -88,7 +88,7 @@ typedef struct {
     bool old; /* behaves like a client without sessions */
     _Atomic int stop, lost, ready;
     uint8_t exported[32];
-    unsigned overlay;
+    _Atomic unsigned overlay, send_overlay;
     pthread_t thread;
 } end;
 struct fastp2p_client { end e; };
@@ -121,10 +121,17 @@ static void *end_run(void *arg) {
                 e->ready = 1;
                 if (e->link)
                     fp_link_service(e->link, FASTP2P_PATH_LAN, now);
+                if (e->send_overlay) {
+                    /* The tunnel encodes main=4 in little-endian order. */
+                    const uint8_t frame[] = {4, 0, 1, 0, 42};
+                    CHECK(!opq_write_datagram(e->q, frame, sizeof(frame)));
+                    e->send_overlay = 0;
+                }
                 CHECK(opq_flush_tx(e->q) >= 0);
                 /* The overlay's own datagrams must keep passing beside sessions. */
                 while (opq_read_datagram(e->q, small, sizeof(small)))
-                    ++e->overlay;
+                    if (small[0] == 4)
+                        ++e->overlay;
             }
         }
         fp_hub_dispatch(e->hub);
@@ -290,6 +297,16 @@ static void *reader(void *arg) {
 }
 
 /* ---- cases ---- */
+static void overlay(void) {
+    up(1000, 0, 1500, false);
+    A.e.send_overlay = B.e.send_overlay = 1;
+    uint64_t until = us() + 2000000;
+    while ((!A.e.overlay || !B.e.overlay) && us() < until)
+        usleep(1000);
+    CHECK(A.e.overlay && B.e.overlay);
+    down();
+}
+
 static void handshake(void) {
     up(1000, 0, 1500, false);
     fastp2p_listener *w = serve("test.main", 0), *again = NULL;
@@ -1189,6 +1206,7 @@ int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
 #define CASE(name, call) if (!*only || !strcmp(only, name)) call
+    CASE("overlay", overlay());
     CASE("handshake", handshake());
     CASE("streams", streams(1000, 0, 32 << 20));
     CASE("lossy", streams(5000, 10, 2 << 20));

@@ -20,10 +20,7 @@
 /* Out of this many picks, one goes to the lowest waiting priority. */
 #define LOW_SHARE 20
 
-/* Datagram: type, flags, session, channel. The first byte is never 0, which
- * is what older peers use to recognize the overlay's own datagrams. */
-#define DG_WHOLE 0x10
-#define DG_HALF 0x11
+/* Datagram: type, flags, session, channel. */
 #define DG_HEAD 4
 #define DG_HALF_HEAD 8
 #define STREAM_HEAD 8 /* "FS", version, session, channel, 0, 0, 0 */
@@ -958,7 +955,7 @@ static void deliver(session *s, channel *ch, const uint8_t *a, size_t an, const 
 }
 static void on_datagram(void *user, const uint8_t *p, size_t size) {
     fp_session_link *l = user;
-    if (size < DG_HEAD || (p[0] != DG_WHOLE && p[0] != DG_HALF) || p[1])
+    if (size < DG_HEAD || (p[0] != OPQ_DG_WHOLE && p[0] != OPQ_DG_HALF) || p[1])
         return;
     lock(&l->hub->lock);
     session *s = link_session(l, p[2]);
@@ -966,7 +963,7 @@ static void on_datagram(void *user, const uint8_t *p, size_t size) {
     if (!ch || ch->kind != FASTP2P_CHANNEL_DATAGRAM || ch->finished || ch->error ||
         s->state == FASTP2P_SESSION_CLOSED || (s->incoming && s->state != FASTP2P_SESSION_OPEN))
         goto done;
-    if (p[0] == DG_WHOLE) {
+    if (p[0] == OPQ_DG_WHOLE) {
         if (size - DG_HEAD <= FASTP2P_DATAGRAM_MAX)
             deliver(s, ch, p + DG_HEAD, size - DG_HEAD, NULL, 0);
         goto done;
@@ -1012,13 +1009,13 @@ static void frame_build(fp_session_link *l, size_t max) {
     f[2] = l->current_session->id;
     f[3] = l->current_channel->id;
     if (!l->halved) {
-        f[0] = DG_WHOLE;
+        f[0] = OPQ_DG_WHOLE;
         memcpy(f + DG_HEAD, d->data, d->size);
         l->frame_size = DG_HEAD + d->size;
         return;
     }
     size_t first = (d->size + 1) / 2;
-    f[0] = DG_HALF;
+    f[0] = OPQ_DG_HALF;
     f[4] = (uint8_t)(l->message >> 8);
     f[5] = (uint8_t)l->message;
     f[6] = l->part;

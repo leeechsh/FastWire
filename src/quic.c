@@ -338,7 +338,7 @@ static int receive_datagram(ngtcp2_conn *conn, uint32_t flags, const uint8_t *da
     (void)conn;
     if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || !datalen || datalen > OPQ_DGRAM_MAX)
         return 0;
-    if (data[0]) {
+    if (data[0] == OPQ_DG_WHOLE || data[0] == OPQ_DG_HALF) {
         ++q->rx_progress_seq;
         if (q->ops)
             q->ops->datagram(q->ops_user, data, datalen);
