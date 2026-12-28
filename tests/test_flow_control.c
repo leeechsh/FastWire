@@ -30,6 +30,7 @@ static void client_free(fastp2p_client *c) {
         if (c->overlays[i].used)
             close_overlay_now(c, i, 0);
     op_close(c->tunnels[0].fd);
+    fp_crypto_clear(&c->tunnels[0].crypto);
     op_buffer_clear(&c->tunnels[0].tx);
     op_buffer_clear(&c->tunnels[0].rx);
     free(c);
