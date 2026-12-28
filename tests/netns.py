@@ -47,7 +47,7 @@ class World:
             self.at(where, f"ip addr add {address} dev {name}")
             self.at(where, f"ip link set {name} up")
 
-    def build(self):
+    def build(self, one_lan=False):
         for name in self.names.values():
             run(f"ip netns add {name}")
         for where in self.names:
@@ -68,7 +68,17 @@ class World:
             # Not every kernel has it. The rest works without a delay too.
             self.at("hub", f"tc qdisc add dev wan{i} root netem delay 20ms", check=False)
         self.at("alpha", "ip route add default via 10.1.0.1")
-        self.at("bravo", "ip route add default via 10.3.0.1")
+        if not one_lan:
+            self.at("bravo", "ip route add default via 10.3.0.1")
+            return
+        # bravo is at the same router as alpha.
+        self.at("bravo", "ip link set up3 down")
+        run(f"ip link add lan2 netns {self.names['nat1']} type veth peer name up1 netns {self.names['bravo']}")
+        for command in ("ip link add br0 type bridge", "ip addr del 10.1.0.1/24 dev lan", "ip addr add 10.1.0.1/24 dev br0",
+                        "ip link set lan master br0", "ip link set lan2 master br0", "ip link set lan2 up", "ip link set br0 up"):
+            self.at("nat1", command)
+        for command in ("ip addr add 10.1.0.3/24 dev up1", "ip link set up1 up", "ip route add default via 10.1.0.1"):
+            self.at("bravo", command)
 
     def remove(self):
         for name in self.names.values():
@@ -116,13 +126,22 @@ CASES = {
     "alpha moves to another network": (World.move, 13),
     "bravo gets another public address": (World.new_public_address, 13),
     "nothing works any more": (World.cut, None),
+    "UDP never works, without a site": (lambda w: None, 1),
+    "UDP works only inside the network of both": (lambda w: time.sleep(6), 1),
+    "UDP does not even work inside the network of both": (lambda w: None, 1),
+}
+# The path without a site, if the gateway cannot be reached over UDP.
+NO_UDP = {
+    "UDP never works, without a site": "tcp_direct",
+    "UDP works only inside the network of both": "lan",
+    "UDP does not even work inside the network of both": "tcp_lan",
 }
 # With a relay site at the address of the gateway. The paths that must follow.
 RELAYED = {
     "UDP stops": (World.udp_stops, 3, "direct site"),
     "UDP stops for a while": (World.udp_stops_for_a_while, 3, "direct site direct"),
-    "UDP never works": (lambda w: None, 1, "site"),
-    "UDP never works and alpha moves": (World.move, 9, "site"),
+    "UDP never works": (lambda w: None, 1, "site tcp_direct"),
+    "UDP never works and alpha moves": (World.move, 9, "tcp_direct site tcp_direct"),
     "UDP reaches only the site": (lambda w: time.sleep(3), 1, "site"),
     "UDP reaches only the site, then nothing": (World.udp_stops, 2, "site"),
     "UDP reaches only the site and alpha moves": (World.move, 9, "site"),
@@ -145,12 +164,18 @@ def inside(program, owner, number):
             if name in RELAYED:
                 b.gateway.sites = [Site(b.key, b.cert, host=HOST)]
                 env["FASTPEER_SITE_CA"] = str(b.cert)
-            if "never" in name:
+            if "never" in name or name in NO_UDP:
                 world.udp(False)
+            if "not even" in name:
+                world.at("alpha", "iptables -w 10 -A INPUT -p udp -j DROP")
             if "only the site" in name:
                 world.udp(False, ["FORWARD"])
 
             def act():
+                want = NO_UDP.get(name, "tcp_direct" if "never" in name else "")
+                if want:
+                    b.until("the path " + want, lambda: f"path {want}\n" in b.out(NAMES[0]), 25)
+                    time.sleep(1)
                 if RELAYED.get(name, ("", 0, ""))[2].startswith("direct"):
                     b.until("a direct path", lambda: "path direct" in b.out(NAMES[0]), 15)
                     time.sleep(1)
@@ -158,15 +183,22 @@ def inside(program, owner, number):
                     site = b.gateway.sites[0]
                     b.until("UDP to the site", lambda: site.over_udp > 50, 10)
                 happen(world)
+                if "never works and" in name:
+                    b.until("TCP again", lambda: b.out(NAMES[0]).count("path tcp") == 2, 25)
                 if "only the site and" in name:
                     before = site.over_udp
                     b.until("UDP to the site again", lambda: site.over_udp > before + 50, 15)
-            took = ride_out(b, act, limit, env=env, breaks=name not in RELAYED or "moves" in name)
+            took = ride_out(b, act, limit, env=env, breaks="moves" in name if name in RELAYED else name not in NO_UDP)
             paths = re.findall(r"^path (\w+)", b.out(NAMES[0]), re.M)
             if name in RELAYED and " ".join(paths[paths[0] != RELAYED[name][2].split()[0]:]) != RELAYED[name][2]:
                 raise SystemExit(f"FAIL it took the paths {paths}")
             if RELAYED.get(name, ("", 0, ""))[2] == "site":
                 took = f"open after {re.search(r'open after (.*) ms', b.out(NAMES[0]))[1]}, longest gap {took}"
+            elif name in NO_UDP:
+                if paths[-1] != NO_UDP[name]:
+                    raise SystemExit(f"FAIL it took the paths {paths}")
+            elif "never" in name:
+                pass
             elif any("punch udppunch" not in b.log(n) for n in NAMES):
                 raise SystemExit("FAIL the NATs were not punched")
             print(took)
@@ -194,7 +226,7 @@ def main():
     def case(number):
         world = World(os.getpid(), number)
         try:
-            world.build()
+            world.build("network of both" in list(CASES)[number])
             p = subprocess.run(["ip", "netns", "exec", world.names["hub"], sys.executable, __file__, program,
                                 str(os.getpid()), str(number)],
                                capture_output=True, text=True, timeout=90)

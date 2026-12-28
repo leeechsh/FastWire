@@ -24,6 +24,7 @@ struct fp_link {
     uint8_t key[32];
     stream *streams;
     fastp2p_path_kind path;
+    bool stream;
     uint32_t route;
     unsigned picks, turn[FP_LEVELS];
     int picked;     /* whose item QUIC has now */
@@ -318,8 +319,9 @@ void fp_link_recover(fp_link *l, bool recovering, uint64_t silent, uint64_t now)
     EACH(l->services, i)
         PART(l, i, recover, recovering, silent, now);
 }
-void fp_link_moved(fp_link *l, fastp2p_path_kind path, uint32_t route) {
+void fp_link_moved(fp_link *l, fastp2p_path_kind path, bool stream, uint32_t route) {
     l->path = path;
+    l->stream = stream;
     l->route = route;
 }
 void fp_link_service(fp_link *l, uint64_t now) {
@@ -344,6 +346,7 @@ fastp2p_path_kind fp_link_path(const fp_link *l, uint32_t *route) {
         *route = l->route;
     return l->path;
 }
+bool fp_link_stream(const fp_link *l) { return l->stream; }
 int fp_link_open(fp_link *l, unsigned index, void *context, int64_t *sid) {
     stream *t = stream_new(l, (int)index, context);
     if (!t)

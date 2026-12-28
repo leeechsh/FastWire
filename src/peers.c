@@ -1,5 +1,6 @@
 #include "peers.h"
 #include "proof.h"
+#include "tcp_stream.h"
 #include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,11 @@
 #define RELAY_LATER (1000 * MS)   /* the peer does not answer: it may have another punch in mind */
 #define KEEP (15000 * MS)         /* relays after the last punch or connection */
 #define PUNCH_WAITED (5000 * MS)
+#define STREAM_TIME (3000 * MS)   /* for a TCP connection to prove itself */
+#define STREAM_SETTLE (60000 * MS) /* on TCP, until UDP is tried again. Longer with every try */
+#define STREAM_SETTLES 5
+#define UDP_TRIES 2                /* in vain, before one with TCP */
+#define REMEMBER (600000 * MS)     /* what was tried */
 #define PERMIT_AGAIN (15000 * MS) /* the gateway does not answer while the peer is away */
 
 struct way;
@@ -52,6 +58,10 @@ typedef struct peer {
     uint64_t permitted, renew_at, renewed_at;
     unsigned punches; /* in vain, since a direct path worked */
     uint64_t punch_at;
+    unsigned udp_failed; /* punches, since one with TCP */
+    bool udp_tried;      /* in vain, also inside a shared network */
+    uint64_t remember;
+    bool no_udp; /* it says so */
 } peer;
 /* First part of an attempt, then a carrier, then dead until the next sweep. */
 typedef struct way {
@@ -61,6 +71,7 @@ typedef struct way {
     fp_attempt *attempt; /* NULL once that is over */
     uint32_t id, carrier;
     op_socket fd; /* -1: the shared one */
+    fp_stream *stream; /* TCP: owns fd */
     int family;
     op_addr to;
     bool lan, dead, blocked;
@@ -78,6 +89,7 @@ struct fp_attempt {
     uint64_t connection;   /* the one that its ways carry, 0: a new one, not made yet */
     uint64_t claimed;      /* what we name to the peer */
     bool agreed, won, failed;
+    bool tcp, local;
 };
 struct fp_peers {
     fp_peers_options o;
@@ -87,7 +99,7 @@ struct fp_peers {
     way *ways;
     fp_attempt *attempts;
     uint32_t last_way;
-    bool more;
+    bool more, no_udp;
 };
 
 static bool same_address(const op_addr *a, const op_addr *b) {
@@ -113,6 +125,11 @@ static fp_conn *live(const peer *e, uint64_t now) {
     return e && e->conn && !fp_conn_get(e->conn, now).ended ? e->conn : NULL;
 }
 static bool relayed(const peer *e, uint64_t now) { return live(e, now) && fp_conn_get(e->conn, now).relayed; }
+static bool streamed(const peer *e, uint64_t now) { return live(e, now) && fp_conn_get(e->conn, now).stream; }
+/* There may be a better path than the one in use. */
+static bool improvable(const fp_peers *p, const peer *e, uint64_t now) {
+    return relayed(e, now) || (streamed(e, now) && !p->no_udp && !e->no_udp);
+}
 /* The next connection can be made from this punch. */
 static bool pending(const peer *e, uint64_t now) {
     return e->meeting.agreed && !e->meeting.used && !live(e, now);
@@ -149,6 +166,11 @@ static int way_send(void *user, const uint8_t *data, size_t size) {
         w->blocked |= rc == 1;
         return rc;
     }
+    if (w->stream) {
+        int rc = fp_stream_send(w->stream, data, size);
+        w->blocked |= rc == 1;
+        return rc;
+    }
     op_socket fd = socket_of(w);
     /* The first error can belong to an earlier packet. */
     for (int tries = 0; fd >= 0 && tries < 3; ++tries) {
@@ -177,14 +199,15 @@ static void way_closed(void *user) {
     lose_way(w);
 }
 static fp_carrier carrier_of(way *w) {
-    return (fp_carrier){w->relay ? FASTP2P_PATH_SITE_RELAY : w->lan ? FASTP2P_PATH_LAN : FASTP2P_PATH_DIRECT, CARRIER_MTU, way_send, way_closed, w};
+    return (fp_carrier){.kind = w->relay ? FASTP2P_PATH_SITE_RELAY : w->lan ? FASTP2P_PATH_LAN : FASTP2P_PATH_DIRECT,
+                        .stream = w->stream != NULL, .mtu = CARRIER_MTU, .send = way_send, .closed = way_closed, .user = w};
 }
 static void prove(way *w, uint64_t now) {
     uint8_t packet[FP_PROOF_SIZE];
     fp_proof_write(&w->proof, packet, now);
     (void)way_send(w, packet, sizeof(packet));
     w->blocked = false; /* lost is as good as late */
-    w->next_send = now + (!w->relay ? RESEND : now - w->began < SECOND ? RELAY_RESEND : RELAY_LATER);
+    w->next_send = now + (!w->relay && !w->stream ? RESEND : now - w->began < SECOND ? RELAY_RESEND : RELAY_LATER);
 }
 static way *way_link(fp_peers *p, const way *from) {
     way *w = calloc(1, sizeof(*w));
@@ -225,7 +248,7 @@ static void relay_close(relay *r, uint64_t now) {
 static void sweep(fp_peers *p, uint64_t now) {
     for (peer **at = &p->peers; *at;) {
         peer *e = *at;
-        if (e->conn || e->attempts || now < e->until) {
+        if (e->conn || e->attempts || now < e->until || now < e->remember) {
             at = &e->next;
             continue;
         }
@@ -242,7 +265,9 @@ static void sweep(fp_peers *p, uint64_t now) {
             continue;
         }
         *at = w->next;
-        if (w->fd >= 0)
+        if (w->stream)
+            fp_stream_free(w->stream);
+        else if (w->fd >= 0)
             op_close(w->fd);
         OPENSSL_cleanse(&w->proof, sizeof(w->proof));
         free(w);
@@ -251,6 +276,17 @@ static void sweep(fp_peers *p, uint64_t now) {
 
 /* ---- using what is proven ---- */
 static void use(way *w, uint64_t now);
+/* A punch found a path that is in use now. */
+static void won(way *w, uint64_t now) {
+    peer *e = w->peer;
+    w->attempt->won = true;
+    e->punches = 0;
+    e->punch_at = now + (w->stream ? STREAM_SETTLE : SETTLE);
+    e->udp_failed = w->stream ? UDP_TRIES : 0; /* so the same comes first next time */
+}
+static const char *how(const way *w, const char *relay, const char *lan, const char *direct, const char *tcp) {
+    return w->relay ? relay : w->stream ? tcp : w->lan ? lan : direct;
+}
 /* The first carrier of a new connection. */
 static void set_up(way *w, uint64_t now) {
     fp_peers *p = w->owner;
@@ -272,13 +308,10 @@ static void set_up(way *w, uint64_t now) {
     if (!e->conn)
         return;
     w->carrier = fp_conn_first(e->conn);
-    note(w, e->meeting.began, w->relay ? "connecting through a relay site" : w->lan ? "connecting inside the shared network"
-                                                                                   : "connecting directly", now);
-    if (!w->relay) {
-        w->attempt->won = true;
-        e->punches = 0;
-        e->punch_at = now + SETTLE;
-    }
+    note(w, e->meeting.began, how(w, "connecting through a relay site", "connecting inside the shared network",
+                                  "connecting directly", "connecting directly over TCP"), now);
+    if (!w->relay)
+        won(w, now);
     /* Others may have been ready before the choice was known. */
     for (way *o = p->ways; o; o = o->next)
         if (o->peer == e)
@@ -310,13 +343,10 @@ static void use(way *w, uint64_t now) {
         lose_way(w);
         return;
     }
-    note(w, a ? a->began : w->began, w->relay ? "a relay site is ready" : w->lan ? "another path inside the shared network"
-                                                                                : "another direct path", now);
-    if (!w->relay) {
-        a->won = true;
-        e->punches = 0;
-        e->punch_at = now + SETTLE;
-    }
+    note(w, a ? a->began : w->began, how(w, "a relay site is ready", "another path inside the shared network",
+                                         "another direct path", "a direct path over TCP"), now);
+    if (!w->relay)
+        won(w, now);
 }
 static void receive(way *w, const op_addr *from, const uint8_t *data, size_t size, uint64_t now) {
     if (fp_proof_id(data, size)) {
@@ -344,31 +374,51 @@ static void receive(way *w, const op_addr *from, const uint8_t *data, size_t siz
     if (w->carrier && w->peer->conn)
         fp_conn_receive(w->peer->conn, w->carrier, data, size, now);
 }
+static void read_stream(way *w, uint64_t now) {
+    const uint8_t *data;
+    for (int n = 0; n < BURST && !w->dead; ++n) {
+        int size = fp_stream_read(w->stream, &data);
+        if (!size)
+            return;
+        if (size > 0) {
+            receive(w, NULL, data, (size_t)size, now);
+            continue;
+        }
+        if (w->carrier && w->peer->conn)
+            fp_conn_carrier_down(w->peer->conn, w->carrier, now);
+        if (!w->dead)
+            lose_way(w);
+        w->owner->more = true; /* the connection has to choose another */
+        return;
+    }
+    w->owner->more = true;
+}
 
 /* ---- attempts ---- */
-fp_attempt *fp_attempt_new(fp_peers *p, const char *name, const uint8_t key[FP_CONN_KEY], uint64_t punch,
-                           const uint8_t secret[FP_CONN_SECRET], bool initiator, uint64_t now) {
-    if (!p || !punch)
+fp_attempt *fp_attempt_new(fp_peers *p, const fp_punch *o, uint64_t now) {
+    if (!p || !o->id)
         return NULL;
     for (fp_attempt *a = p->attempts; a; a = a->next)
-        if (a->proof.id == punch)
+        if (a->proof.id == o->id)
             return NULL;
-    peer *e = peer_get(p, name);
+    peer *e = peer_get(p, o->peer);
     fp_attempt *a = e ? calloc(1, sizeof(*a)) : NULL;
     if (!a)
         return NULL;
-    if (live(e, now) && memcmp(fp_conn_peer_key(e->conn), key, FP_CONN_KEY))
+    if (live(e, now) && memcmp(fp_conn_peer_key(e->conn), o->key, FP_CONN_KEY))
         fp_conn_end(e->conn, FASTP2P_EUNREACH, "another device has the name of the peer now", now);
-    *a = (fp_attempt){.next = p->attempts, .owner = p, .peer = e, .began = now,
-                        .claimed = live(e, now) ? fp_conn_id(e->conn) : 0};
-    memcpy(a->secret, secret, sizeof(a->secret));
-    memcpy(a->key, key, sizeof(a->key));
-    fp_proof_init(&a->proof, secret, punch, initiator);
+    *a = (fp_attempt){.next = p->attempts, .owner = p, .peer = e, .began = now, .tcp = o->tcp,
+                      .claimed = live(e, now) ? fp_conn_id(e->conn) : 0};
+    memcpy(a->secret, o->secret, sizeof(a->secret));
+    memcpy(a->key, o->key, sizeof(a->key));
+    fp_proof_init(&a->proof, o->secret, o->id, o->initiator);
+    e->no_udp = o->peer_no_udp;
     if (!live(e, now))
         meet(e, a, false);
     ++e->attempts;
     return p->attempts = a;
 }
+void fp_attempt_local(fp_attempt *a) { a->local = true; }
 uint64_t fp_attempt_connection(const fp_attempt *a) { return a->claimed; }
 void fp_attempt_agree(fp_attempt *a, uint64_t connection, uint64_t now) {
     if (a->agreed)
@@ -397,9 +447,33 @@ uint32_t fp_attempt_dial(fp_attempt *a, op_socket fd, int family, const op_addr 
     prove(w, now);
     return w->id;
 }
+uint32_t fp_attempt_stream(fp_attempt *a, op_socket fd, const void *early, size_t size, uint64_t now) {
+    op_addr to = {0};
+    int family = op_addr_peername(fd, &to) ? -1 : op_family_index(op_addr_family(&to));
+    fp_stream *s = fp_stream_new(fd, early, size);
+    if (!s)
+        return 0;
+    op_addr_normalize(&to);
+    way *w = family < 0 ? NULL : way_new(a, fd, family, &to, op_addr_private(&to));
+    if (!w) {
+        fp_stream_free(s);
+        return 0;
+    }
+    w->stream = s;
+    w->began = now;
+    uint32_t id = w->id;
+    prove(w, now);
+    if (size)
+        read_stream(w, now);
+    return id;
+}
+bool fp_attempt_waits(const fp_attempt *a, uint32_t id) {
+    const way *w = id ? way_find(a, id) : NULL;
+    return w && !w->dead && !w->carrier;
+}
 op_socket fp_attempt_undial(fp_attempt *a, uint32_t id) {
     way *w = way_find(a, id);
-    if (!w || w->carrier || w->proof.done)
+    if (!w || w->carrier || w->proof.done || w->stream)
         return -1;
     op_socket fd = w->fd;
     w->fd = -1;
@@ -419,7 +493,7 @@ op_socket fp_attempt_leave(fp_attempt *a, uint16_t port, int family, uint64_t no
     op_socket shared = -1;
     for (way *w = a->owner->ways; port && w; w = w->next) {
         op_addr bound;
-        if (w->attempt != a || w->dead || w->fd < 0 || w->family != family || op_addr_socketname(w->fd, &bound) ||
+        if (w->attempt != a || w->dead || w->fd < 0 || w->stream || w->family != family || op_addr_socketname(w->fd, &bound) ||
             op_addr_port(&bound) != port)
             continue;
         shared = w->fd;
@@ -439,9 +513,18 @@ void fp_attempt_free(fp_attempt *a) {
     if (!a)
         return;
     uint64_t now = op_monotonic_ns();
-    a->peer->until = now + KEEP;
-    if (!a->won)
-        a->peer->punch_at = now + punch_pause(++a->peer->punches);
+    peer *e = a->peer;
+    e->until = now + KEEP;
+    if (!a->won) {
+        uint64_t pause = punch_pause(++e->punches);
+        if (streamed(e, now)) /* it works, so there is no hurry */
+            pause = (e->punches < STREAM_SETTLES ? e->punches + 1 : STREAM_SETTLES) * STREAM_SETTLE;
+        e->punch_at = now + pause;
+        e->udp_tried |= !a->tcp;
+        if (!a->local)
+            e->udp_failed = a->tcp ? 0 : e->udp_failed + 1;
+        e->remember = now + REMEMBER;
+    }
     for (way *w = a->owner->ways; w; w = w->next)
         if (w->attempt == a) {
             w->attempt = NULL;
@@ -451,7 +534,7 @@ void fp_attempt_free(fp_attempt *a) {
     while (*at != a)
         at = &(*at)->next;
     *at = a->next;
-    --a->peer->attempts;
+    --e->attempts;
     OPENSSL_cleanse(a, sizeof(*a));
     free(a);
 }
@@ -498,34 +581,48 @@ bool fp_peers_cut(const fp_peers *p, uint64_t now) {
             return true;
     return false;
 }
-static bool seeks(const peer *e, uint64_t now) {
+static bool seeks(const fp_peers *p, const peer *e, uint64_t now) {
     if (!live(e, now))
         return false;
     fp_conn_status s = fp_conn_get(e->conn, now);
-    return s.seek || (s.relayed && !e->attempts && now >= e->punch_at);
+    return s.seek || (improvable(p, e, now) && !e->attempts && now >= e->punch_at);
 }
-bool fp_peers_relayed(const fp_peers *p, const char *name, uint64_t now) { return p && relayed(peer_find(p, name), now); }
-bool fp_peers_address(const fp_peers *p, const char *name, op_socket *fd, op_addr *out) {
+bool fp_peers_improvable(const fp_peers *p, const char *name, uint64_t now) {
+    const peer *e = p ? peer_find(p, name) : NULL;
+    return e && improvable(p, e, now);
+}
+void fp_peers_set_udp(fp_peers *p, bool works) {
+    if (p)
+        p->no_udp = !works;
+}
+bool fp_peers_tcp(const fp_peers *p, const char *name, uint64_t now) {
+    const peer *e = p ? peer_find(p, name) : NULL;
+    if (!e)
+        return false;
+    if (p->no_udp || e->no_udp) /* the gateway knows, and whether they may share a network, where UDP may work */
+        return e->udp_tried;
+    bool in_use = streamed(e, now) && !fp_conn_get(e->conn, now).seek; /* then it is UDP that we look for */
+    return e->udp_failed >= UDP_TRIES && !in_use;
+}
+bool fp_peers_address(const fp_peers *p, const char *name, fp_peers_direct *out) {
     const peer *e = p ? peer_find(p, name) : NULL;
     uint32_t at = e && e->conn ? fp_conn_current(e->conn) : 0;
     for (const way *w = at ? p->ways : NULL; w; w = w->next)
         if (w->peer == e && w->carrier == at && !w->dead && !w->relay) {
-            if (fd)
-                *fd = w->fd >= 0 ? w->fd : p->o.listeners[w->family];
-            *out = w->to;
+            *out = (fp_peers_direct){socket_of(w), w->to, w->stream != NULL};
             return true;
         }
     return false;
 }
 void fp_peers_moved(fp_peers *p) {
     for (peer *e = p ? p->peers : NULL; e; e = e->next)
-        e->punches = 0, e->punch_at = 0;
+        e->punches = 0, e->punch_at = 0, e->udp_failed = 0, e->udp_tried = false;
 }
-bool fp_peers_seeks(const fp_peers *p, const char *name, uint64_t now) { return p && seeks(peer_find(p, name), now); }
+bool fp_peers_seeks(const fp_peers *p, const char *name, uint64_t now) { return p && seeks(p, peer_find(p, name), now); }
 bool fp_peers_next_seek(const fp_peers *p, unsigned *cursor, char name[32], uint64_t now) {
     unsigned i = 0;
     for (const peer *e = p ? p->peers : NULL; e; e = e->next)
-        if (i++ >= *cursor && seeks(e, now)) {
+        if (i++ >= *cursor && seeks(p, e, now)) {
             *cursor = i;
             strcpy(name, e->name);
             return true;
@@ -684,7 +781,9 @@ void fp_peers_receive(fp_peers *p, uint64_t now) {
     p->more = false;
     for (way *w = p->ways; w; w = w->next) {
         w->blocked = false;
-        if (w->fd >= 0 && !w->dead)
+        if (w->stream && !w->dead)
+            read_stream(w, now);
+        else if (w->fd >= 0 && !w->dead)
             read_socket(w, now);
     }
 }
@@ -693,9 +792,14 @@ void fp_peers_service(fp_peers *p, uint64_t now) {
         return;
     for (peer *e = p->peers; e; e = e->next)
         relays_service(p, e, now);
-    for (way *w = p->ways; w; w = w->next)
-        if (!w->dead && (w->attempt || w->relay) && !w->proof.done && now >= w->next_send)
+    for (way *w = p->ways; w; w = w->next) {
+        if (w->dead || (!w->attempt && !w->relay) || w->proof.done)
+            continue;
+        if (w->stream && now - w->began >= STREAM_TIME)
+            lose_way(w); /* somebody else is there */
+        else if (now >= w->next_send)
             prove(w, now);
+    }
     for (fp_attempt *a = p->attempts, *next; a; a = next) {
         next = a->next;
         if (a->connection && !a->won && (!live(a->peer, now) || fp_conn_id(a->peer->conn) != a->connection))
@@ -710,6 +814,12 @@ void fp_peers_service(fp_peers *p, uint64_t now) {
             fp_conn_free(e->conn);
             e->conn = NULL;
             e->until = now + KEEP;
+        }
+    for (way *w = p->ways; w; w = w->next)
+        if (w->stream && !w->dead) {
+            int rc = fp_stream_flush(w->stream, now);
+            w->blocked |= rc > 0;
+            p->more |= rc < 0; /* reading finds the end */
         }
     sweep(p, now);
 }
@@ -727,8 +837,8 @@ uint64_t fp_peers_deadline(fp_peers *p, uint64_t now) {
         if (e->relay_count && e->renew_at > now) /* else the gateway is away */
             SOONER(e->renew_at);
         if (!e->conn && !e->attempts)
-            SOONER(e->until);
-        if (relayed(e, now) && !e->attempts && e->punch_at > now)
+            SOONER(e->until > now ? e->until : e->remember);
+        if (improvable(p, e, now) && !e->attempts && e->punch_at > now)
             SOONER(e->punch_at);
 #undef SOONER
         if (!e->conn)

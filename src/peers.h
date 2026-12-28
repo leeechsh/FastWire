@@ -12,6 +12,9 @@
  * example one over the internet and one inside a shared network: all of them
  * become carriers of the connection.
  *
+ * A punch uses UDP or TCP, which the gateway tells both ends. TCP is for
+ * networks that stop UDP. Its paths are used until there is one over UDP.
+ *
  * Relay sites belong to the peer, not to a punch. They are ways too, open from
  * the first punch until some time after the last use. So nobody need
  * wait for a direct path, and has another when that dies.
@@ -54,26 +57,46 @@ bool fp_peers_connected(const fp_peers *, const char *peer, uint64_t now);
 /* No path to a peer answers, though it is in use: the gateway may be cut
  * off as well. */
 bool fp_peers_cut(const fp_peers *, uint64_t now);
-/* A punch would help: the connection has not come back by itself, or it has
- * only a relay and the last try is long enough ago. */
+/* A punch would help: the connection has not come back by itself, or it could
+ * have a better path and the last try is long enough ago. */
 bool fp_peers_seeks(const fp_peers *, const char *peer, uint64_t now);
-/* It uses a relay now, so a direct path is still wanted. */
-bool fp_peers_relayed(const fp_peers *, const char *peer, uint64_t now);
+/* It uses a relay now, or TCP although both ends have UDP. */
+bool fp_peers_improvable(const fp_peers *, const char *peer, uint64_t now);
+/* The next punch with this peer should use TCP. The gateway may choose it
+ * anyway, if UDP does not get through at one of the ends. */
+bool fp_peers_tcp(const fp_peers *, const char *peer, uint64_t now);
+/* Whether UDP gets through at all where we are. */
+void fp_peers_set_udp(fp_peers *, bool works);
 /* Where it is connected to directly, and with which socket. False: it is not. */
-bool fp_peers_address(const fp_peers *, const char *peer, op_socket *fd, op_addr *);
+typedef struct {
+    op_socket fd;
+    op_addr remote;
+    bool tcp;
+} fp_peers_direct;
+bool fp_peers_address(const fp_peers *, const char *peer, fp_peers_direct *);
 /* The network has changed: try again soon. */
 void fp_peers_moved(fp_peers *);
 /* All of these peers. cursor starts at 0. */
 bool fp_peers_next_seek(const fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
 
-/* key is the public one of the peer, who has to prove it before any service is
- * reached. If we are connected to a device with another key under this name,
- * that connection ends. secret is new for each punch: only the two ends and the
- * gateway know it, and it tells which address belongs to the punch, not who is
- * there. The initiator becomes the client of a new connection. NULL: a punch
- * with this id exists, or no memory. */
-fp_attempt *fp_attempt_new(fp_peers *, const char *peer, const uint8_t key[FP_CONN_KEY], uint64_t punch,
-                           const uint8_t secret[FP_CONN_SECRET], bool initiator, uint64_t now);
+typedef struct {
+    const char *peer;
+    /* The public key of the peer, who has to prove it before any service is
+     * reached. If we are connected to a device with another key under this
+     * name, that connection ends. */
+    const uint8_t *key;
+    uint64_t id; /* of the punch */
+    /* New for each punch. Only the two ends and the gateway know it, and it
+     * tells which address belongs to the punch, not who is there. */
+    const uint8_t *secret;
+    bool initiator;   /* becomes the client of a new connection */
+    bool tcp;         /* what both ends punch with */
+    bool peer_no_udp; /* the peer says that UDP does not get through there */
+} fp_punch;
+/* NULL: a punch with this id exists, or no memory. */
+fp_attempt *fp_attempt_new(fp_peers *, const fp_punch *, uint64_t now);
+/* It only tries a shared network, so it tells nothing about the internet. */
+void fp_attempt_local(fp_attempt *);
 /* Our connection to this peer when the punch began, 0: none. Each end names
  * it to the other. If both name the same, the punch adds paths to it. If not,
  * one end has lost its own: what is left of it ends, and the punch makes a new
@@ -83,6 +106,11 @@ void fp_attempt_agree(fp_attempt *, uint64_t connection, uint64_t now);
 /* Prove an address and take the socket, or use the shared one of that family
  * if fd is -1. Returns a handle, or 0 after closing fd. */
 uint32_t fp_attempt_dial(fp_attempt *, op_socket fd, int family, const op_addr *to, bool lan, uint64_t now);
+/* The same for a connected TCP socket. Several may be tried at once. It is
+ * closed if the peer is not there. early: what was read from it before. */
+uint32_t fp_attempt_stream(fp_attempt *, op_socket fd, const void *early, size_t size, uint64_t now);
+/* It is still open, and not in use yet: wait before trying others. */
+bool fp_attempt_waits(const fp_attempt *, uint32_t way);
 /* Give up a way that is not proven. The socket, or -1 if it is shared or the
  * way is gone. */
 op_socket fp_attempt_undial(fp_attempt *, uint32_t way);

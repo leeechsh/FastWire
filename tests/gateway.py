@@ -136,8 +136,8 @@ class Client:
 class Probes:
     """Tell a client the address its packet came from, as a NAT would show it."""
 
-    def __init__(self, host="127.0.0.1"):
-        for port in PROBE_UDP:
+    def __init__(self, host="127.0.0.1", udp=True):
+        for port in PROBE_UDP if udp else ():
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.bind((host, port))
             threading.Thread(target=self.udp, args=(s,), daemon=True).start()
@@ -180,6 +180,10 @@ class Gateway:
     sites: relay sites (relay_site.py) for everybody, or nobody if permits is
     False. lifetime: of a permit, in seconds. renewed counts the later ones.
 
+    udp: False drops what the ends tell each other for a punch over UDP, so that
+    none succeeds. apart: the ends cannot share a network, although they have the
+    same address here. over_tcp counts the rendezvous for TCP.
+
     keys: device keys to tell instead of what a client announced, by its name.
 
     A rendezvous is described in docs/rendezvous.zh-CN.md. meetings counts them."""
@@ -189,9 +193,10 @@ class Gateway:
     def __init__(self, key, cert, token, port=0, host="127.0.0.1"):
         self.token, self.online, self.signed_in = token, {}, 0
         self.knows_meetings, self.meetings, self.asked = True, 0, 0
-        self.last, self.live, self.held, self.left = time.time_ns(), {}, {}, {}
+        self.last, self.live, self.held, self.left, self.wants_tcp = time.time_ns(), {}, {}, {}, {}
         self.lock = threading.RLock()  # of what is about a rendezvous
         self.edit, self.keys = lambda sub, body: body, {}
+        self.udp, self.apart, self.over_tcp = True, False, 0
         self.versions, self.sites, self.permits, self.lifetime, self.renewed = (0, 0), [], True, 300, 0
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
@@ -269,14 +274,15 @@ class Gateway:
             for asker, peer in list(self.held):
                 if asker is client:
                     self.held.pop((asker, peer)).cancel()
-            for number, (ends, asked, _) in list(self.live.items()):
+            for number, (ends, asked, _, tcp) in list(self.live.items()):
                 if client in ends:
                     del self.live[number]
                     other = ends[1 - ends.index(client)]
                     if other in asked:
-                        self.hold(other, client.name)
+                        self.hold(other, client.name, tcp)
 
-    def hold(self, client, peer):
+    def hold(self, client, peer, tcp):
+        self.wants_tcp[client, peer] = tcp
         if (client, peer) not in self.held:
             def give_up():
                 with self.lock:
@@ -295,22 +301,25 @@ class Gateway:
 
     def about(self, client):
         address = client.address
+        lan = {"lanIP": address} if address == "127.0.0.1" else \
+            {k: client.report[k] for k in ("lanIP", "lanIPList") if client.report.get(k)}
         return {"peerNode": client.name, "families": 1, "hasIPv4": 1, "IPv4": address,
-                **({"lanIP": address} if address == "127.0.0.1" else {}), "online": 1}
+                **lan, "online": 1,
+                **({"udpBlocked": 1} if client.report.get("udpBlocked") else {})}
 
-    def ask(self, client, name, seen=0):
+    def ask(self, client, name, seen=0, tcp=False):
         with self.lock:
             peer = self.online.get(name)
             if not peer or not peer.report:
                 if peer or time.monotonic() - self.left.get(name, -self.RECENT) < self.RECENT:
-                    self.hold(client, name)
+                    self.hold(client, name, tcp)
                 else:
                     self.tell(client, 3, {"peer": name, "reason": "offline"})
                 return
             if not peer.meets or not peer.report.get("deviceKey"):
                 self.tell(client, 3, {"peer": name, "reason": "version"})
                 return
-            for number, (ends, asked, until) in list(self.live.items()):
+            for number, (ends, asked, until, _) in list(self.live.items()):
                 if set(ends) == {client, peer}:
                     if number > seen and time.monotonic() < until:
                         asked.add(client)
@@ -318,12 +327,16 @@ class Gateway:
                     del self.live[number]
             self.last += 1
             self.meetings += 1
-            self.live[self.last] = (client, peer), {client}, time.monotonic() + self.LIFETIME
+            self.live[self.last] = (client, peer), {client}, time.monotonic() + self.LIFETIME, tcp
             secret = secrets.token_hex(32)
+            # Inside a network that they may share, UDP may work all the same.
+            tcp = tcp or (self.apart or client.address != peer.address) and any(c.report.get("udpBlocked") for c in (client, peer))
+            self.over_tcp += tcp
             for to, other in ((peer, client), (client, peer)):
                 self.tell(to, 1, {"id": self.last, "peer": other.name, "primary": to is client,
                                   "key": self.keys.get(other.name, other.report.get("deviceKey")),
-                                  "secret": secret, "about": self.about(other), **self.relay(to, other)})
+                                  "secret": secret, "about": self.about(other),
+                                  **({"tcp": True} if tcp else {}), **self.relay(to, other)})
 
     def relay(self, client, peer):
         """The permits for one of two devices, if they may use a site."""
@@ -341,12 +354,14 @@ class Gateway:
 
     def offer(self, client, body):
         with self.lock:
-            ends = self.live.get(body["id"], ((), None, None))[0]
+            ends, _, _, tcp = self.live.get(body["id"], ((), None, None, False))
         if client in ends:
             sub = 1 if client is ends[0] else 2
             if "link" in body:
                 body["link"]["version"] += self.versions[sub - 1]
-            else:
+            elif not self.udp and not tcp:
+                return
+            elif not {"udpPunchReady", "tcpPredictReady"} & body.keys():
                 body = self.edit(sub, body)
             if body is not None:
                 self.tell(ends[1 - ends.index(client)], 2, body)
@@ -366,10 +381,13 @@ class Gateway:
                 for asker, peer in list(self.held):
                     if peer == client.name:
                         self.held.pop((asker, peer)).cancel()
-                        self.ask(asker, peer)
+                        self.ask(asker, peer, tcp=self.wants_tcp[asker, peer])
+        elif (main, sub) == (6, 9):
+            client.report.update(json.loads(body))
         elif (main, sub) == (8, 0) and client.meets:
             self.asked += 1
-            self.ask(client, json.loads(body)["peer"], json.loads(body).get("seen", 0))
+            ask = json.loads(body)
+            self.ask(client, ask["peer"], ask.get("seen", 0), ask.get("tcp", False))
         elif (main, sub) == (8, 2) and client.meets:
             self.offer(client, json.loads(body))
         elif (main, sub) == (8, 4) and client.meets:

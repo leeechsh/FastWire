@@ -111,8 +111,8 @@ typedef struct {
     size_t struct_size;
     uint64_t path_epoch;          /* 每次换路加一，类型不变时也加 */
     fastp2p_path_kind path;
-    fastp2p_transport transport;
-    int datagrams_native;         /* 0 = 数据报借可靠流传送，丢包时会一起等待 */
+    fastp2p_transport transport;  /* TCP = 当前路径是两端之间的 TCP，用在 UDP 不通时 */
+    int datagrams_native;         /* 0 = 当前路径是 TCP，丢包时后面的数据会一起等待 */
     uint32_t datagram_efficient;  /* 不拆包能装下的长度：1280 或 1152 */
     uint32_t rtt_us, rtt_min_us, rtt_var_us; /* 0 = 尚无样本 */
     uint64_t delivery_rate_bps;   /* 最近 1 秒对端确认收到的速率，含包头 */

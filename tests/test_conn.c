@@ -45,8 +45,8 @@ static void closed_direct(void *user) { end *e = user; ++e->closed; e->sent_afte
 static void closed_relay(void *user) { end *e = user; ++e->closed; e->sent_after[RELAY] = 1; e->handle[RELAY] = 0; }
 static fp_carrier carrier_of(end *e, int kind) {
     e->sent_after[kind] = 0;
-    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, 1500, send_direct, closed_direct, e}
-                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, 1284, send_relay, closed_relay, e};
+    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, false, 1500, send_direct, closed_direct, e}
+                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, false, 1284, send_relay, closed_relay, e};
 }
 static void conn_up(end *e, int first) {
     fp_conn_options o = {.services = &e->services, .self = e->server ? "node-bbbb" : "node-aaaa",

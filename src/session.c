@@ -1346,8 +1346,8 @@ static void link_stats(fp_session_link *l) {
         ++s->path_epoch;
     l->route = route;
     s->path = path;
-    s->transport = FASTP2P_TRANSPORT_QUIC;
-    s->datagrams_native = 1;
+    s->datagrams_native = !fp_link_stream(l->link);
+    s->transport = s->datagrams_native ? FASTP2P_TRANSPORT_QUIC : FASTP2P_TRANSPORT_TCP;
     s->datagram_efficient = efficient;
     s->rtt_us = (uint32_t)(q.rtt_ns / 1000);
     s->rtt_min_us = (uint32_t)(q.rtt_min_ns / 1000);

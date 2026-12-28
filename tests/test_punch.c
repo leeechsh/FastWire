@@ -3,7 +3,9 @@
 #include "keys.h"
 #include "proof.h"
 #include "session.h"
+#include "tcp_stream.h"
 #include "wire.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -224,9 +226,15 @@ static void release(void) {
     sa = sb = NULL;
 }
 typedef struct { fp_attempt *a, *b; } pair;
+static bool with_tcp;
+static fp_attempt *attempt(end *e, uint64_t id) {
+    bool a = e == &A;
+    fp_punch p = {.peer = a ? "node-bravo" : "node-alpha", .key = test_public(a ? bravo : 'a'), .id = id,
+                  .secret = secret, .initiator = a, .tcp = with_tcp};
+    return fp_attempt_new(e->peers, &p, op_monotonic_ns());
+}
 static pair punch(uint64_t id) {
-    uint64_t now = op_monotonic_ns();
-    pair p = {fp_attempt_new(A.peers, "node-bravo", test_public(bravo), id, secret, true, now), fp_attempt_new(B.peers, "node-alpha", test_public('a'), id, secret, false, now)};
+    pair p = {attempt(&A, id), attempt(&B, id)};
     CHECK(p.a && p.b);
     return p;
 }
@@ -253,7 +261,7 @@ static void own_sockets(void) {
     uint32_t wa, wb;
     session();
     pair p = punch(11);
-    CHECK(!fp_attempt_new(A.peers, "node-bravo", test_public(bravo), 11, secret, true, 1)); /* one punch has one attempt */
+    CHECK(!attempt(&A, 11)); /* one punch has one attempt */
     CHECK(!fp_attempt_connection(p.a) && !connected(&A, "node-bravo"));
     open_way(p, &wa, &wb);
     spend(200);
@@ -307,7 +315,7 @@ static void same_address(void) {
     op_socket fd = udp(&a);
     fp_attempt *t[3];
     for (unsigned i = 0; i < 3; ++i)
-        CHECK((t[i] = fp_attempt_new(B.peers, "node-alpha", test_public('a'), 61 + i, secret, false, op_monotonic_ns())));
+        CHECK((t[i] = attempt(&B, 61 + i)));
     for (unsigned i = 0; i < 3; ++i) {
         fp_proof p;
         uint8_t x[FP_PROOF_SIZE];
@@ -437,7 +445,7 @@ static void given_up(void) {
     UNTIL(!connected(&A, "node-bravo"));
     op_socket fa = udp(&a);
     B.listener[0] = udp(&b);
-    p.b = fp_attempt_new(B.peers, "node-alpha", test_public('a'), 43, secret, false, op_monotonic_ns());
+    p.b = attempt(&B, 43);
     CHECK(fp_attempt_dial(p.a, fa, 0, &b, false, op_monotonic_ns()));
     UNTIL(fp_attempt_result(p.a) == -1);
     fp_attempt_free(p.a);
@@ -485,7 +493,7 @@ static void relayed(void) {
     CHECK(site.passed && !connected(&A, "node-bravo")); /* proven, but nothing is agreed */
     agree(p);
     served();
-    CHECK(path() == FASTP2P_PATH_SITE_RELAY && fp_peers_relayed(A.peers, "node-bravo", op_monotonic_ns()));
+    CHECK(path() == FASTP2P_PATH_SITE_RELAY && fp_peers_improvable(A.peers, "node-bravo", op_monotonic_ns()));
     /* The punch goes on, and what it finds joins that connection. */
     CHECK(!fp_attempt_result(p.a) && !fp_attempt_result(p.b));
     uint64_t now = op_monotonic_ns();
@@ -495,7 +503,7 @@ static void relayed(void) {
     UNTIL(won(p));
     leave(p);
     UNTIL(path() == FASTP2P_PATH_DIRECT);
-    CHECK(state(sa) == FASTP2P_SESSION_OPEN && !fp_peers_relayed(A.peers, "node-bravo", op_monotonic_ns()));
+    CHECK(state(sa) == FASTP2P_SESSION_OPEN && !fp_peers_improvable(A.peers, "node-bravo", op_monotonic_ns()));
     /* The site goes away and returns: a way of its own again, without a punch. */
     site.down = true;
     pair_up();
@@ -554,15 +562,246 @@ static void relay_refused(void) {
     fp_attempt_free(p.b);
 }
 
+/* ---- TCP ---- */
+static void tcp_pair(op_socket *a, op_socket *b) {
+    op_addr at;
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), s;
+    CHECK(l >= 0 && c >= 0 && !op_addr_from_text(&at, "127.0.0.1", 0) && !bind(l, &at.u.sa, at.len) && !listen(l, 1));
+    CHECK(!op_addr_socketname(l, &at) && !connect(c, &at.u.sa, at.len) && (s = accept(l, NULL, NULL)) >= 0);
+    CHECK(!fcntl(c, F_SETFL, O_NONBLOCK) && !fcntl(s, F_SETFL, O_NONBLOCK));
+    close(l);
+    *a = c;
+    *b = s;
+}
+static void open_stream(pair p, uint32_t *wa, uint32_t *wb) {
+    op_socket a, b;
+    tcp_pair(&a, &b);
+    CHECK((*wa = fp_attempt_stream(p.a, a, NULL, 0, op_monotonic_ns())));
+    CHECK((*wb = fp_attempt_stream(p.b, b, NULL, 0, op_monotonic_ns())));
+}
+static void framing(void) {
+    static const uint8_t wire[] = {3, 0, 'a', 'b', 'c', 1, 0, 'd', 0xdc, 5};
+    uint8_t large[FP_STREAM_PACKET + 1] = {7};
+    const uint8_t *p;
+    op_socket a, b;
+    tcp_pair(&a, &b);
+    fp_stream *s = fp_stream_new(b, wire, 1);
+    CHECK(s && fp_stream_socket(s) == b && fp_stream_send(s, large, 0) == 2 && fp_stream_send(s, large, sizeof(large)) == 2);
+    for (unsigned i = 1; i < sizeof(wire); ++i) { /* byte by byte */
+        CHECK(send((int)a, wire + i, 1, 0) == 1);
+        spend(1);
+        CHECK(fp_stream_read(s, &p) == (i == 4 ? 3 : i == 7));
+        CHECK((i != 4 || !memcmp(p, "abc", 3)) && (i != 7 || *p == 'd'));
+    }
+    CHECK(send((int)a, large, FP_STREAM_PACKET, 0) == FP_STREAM_PACKET); /* the largest */
+    spend(1);
+    CHECK(fp_stream_read(s, &p) == FP_STREAM_PACKET && *p == 7 && !fp_stream_read(s, &p));
+    /* Nobody reads: it refuses in time, and goes on where it was. */
+    unsigned sent = 0, got = 0;
+    int rc = 0;
+    while (!(rc = fp_stream_send(s, large, 1000)) && sent < 100000)
+        ++sent;
+    CHECK(rc == 1 && sent > 16);
+    fp_stream *o = fp_stream_new(a, NULL, 0);
+    for (uint64_t end = op_monotonic_ns() + 3000 * MS; got < sent && op_monotonic_ns() < end;) {
+        CHECK(fp_stream_flush(s, op_monotonic_ns()) >= 0);
+        while ((rc = fp_stream_read(o, &p)) > 0) {
+            CHECK(rc == 1000 && *p == 7);
+            ++got;
+        }
+        CHECK(!rc);
+    }
+    CHECK(got == sent && !fp_stream_flush(s, op_monotonic_ns()));
+    /* What was sent last arrives. */
+    CHECK(!fp_stream_send(s, large, 5));
+    fp_stream_free(s);
+    spend(1);
+    CHECK(fp_stream_read(o, &p) == 5 && fp_stream_read(o, &p) == -1 && fp_stream_read(o, &p) == -1);
+    fp_stream_free(o);
+    static const uint8_t bad[][2] = {{0, 0}, {0xdd, 5}, {'G', 'E'}};
+    for (unsigned i = 0; i < 3; ++i) {
+        tcp_pair(&a, &b);
+        CHECK((s = fp_stream_new(b, bad[i], 2)) && fp_stream_read(s, &p) == -1 && fp_stream_flush(s, 1) == -1);
+        fp_stream_free(s);
+        close((int)a);
+    }
+}
+static bool closed_by_peer(op_socket fd) {
+    uint8_t x[4096];
+    ssize_t n;
+    while ((n = recv((int)fd, x, sizeof(x), 0)) > 0) {}
+    return !n || errno != EAGAIN;
+}
+static fastp2p_session_stats stats(void) {
+    fastp2p_session_stats s = {.struct_size = sizeof(s)};
+    CHECK(!fastp2p_session_get_stats(sa, &s));
+    return s;
+}
+static void over_tcp(void) {
+    uint32_t wa, wb;
+    with_tcp = true;
+    session();
+    pair p = punch(81);
+    /* A port that somebody else has, who says nothing or something else. */
+    op_socket mute, rude, x, y;
+    tcp_pair(&x, &mute);
+    CHECK((wa = fp_attempt_stream(p.a, x, NULL, 0, op_monotonic_ns())) && fp_attempt_waits(p.a, wa));
+    tcp_pair(&y, &rude);
+    CHECK((wb = fp_attempt_stream(p.a, y, NULL, 0, op_monotonic_ns())) && fp_attempt_waits(p.a, wb));
+    CHECK(send((int)rude, "HTTP/1.1 400 Bad Request\r\n", 26, 0) == 26);
+    UNTIL(closed_by_peer(rude));
+    CHECK(!fp_attempt_waits(p.a, wb) && fp_attempt_waits(p.a, wa) && !fp_attempt_result(p.a));
+    /* The real one is found next to them. */
+    open_stream(p, &wa, &wb);
+    agree(p);
+    UNTIL(won(p));
+    CHECK(!fp_attempt_waits(p.a, wa) && !fp_attempt_waits(p.a, 0));
+    served();
+    UNTIL(closed_by_peer(mute)); /* others are given up in time */
+    close((int)rude);
+    close((int)mute);
+    leave(p);
+    fastp2p_session_stats s = stats();
+    CHECK(s.path == FASTP2P_PATH_DIRECT && s.transport == FASTP2P_TRANSPORT_TCP && !s.datagrams_native);
+    fp_peers_direct at;
+    CHECK(fp_peers_address(A.peers, "node-bravo", &at) && at.tcp && at.fd >= 0);
+    spend(1300);
+    /* UDP is wanted still, but not at once. */
+    uint64_t now = op_monotonic_ns();
+    CHECK(fp_peers_improvable(A.peers, "node-bravo", now) && !fp_peers_seeks(A.peers, "node-bravo", now + 2000 * MS));
+    fp_peers_moved(A.peers);
+    CHECK(fp_peers_seeks(A.peers, "node-bravo", now) && !fp_peers_tcp(A.peers, "node-bravo", now));
+    fp_peers_set_udp(A.peers, false);
+    CHECK(!fp_peers_improvable(A.peers, "node-bravo", now) && !fp_peers_seeks(A.peers, "node-bravo", now));
+    fp_peers_set_udp(A.peers, true);
+    /* And taken once it is there. */
+    with_tcp = false;
+    p = punch(82);
+    open_way(p, &wa, &wb);
+    agree(p);
+    UNTIL(won(p));
+    leave(p);
+    UNTIL(stats().transport == FASTP2P_TRANSPORT_QUIC);
+    CHECK(stats().datagrams_native && state(sa) == FASTP2P_SESSION_OPEN && stats().path_epoch > s.path_epoch);
+}
+/* B only learns from the first bytes which punch a connection belongs to. */
+static void tcp_listener(void) {
+    with_tcp = true;
+    session();
+    pair p = punch(83);
+    agree(p);
+    op_socket a, b;
+    tcp_pair(&a, &b);
+    CHECK(fp_attempt_stream(p.a, a, NULL, 0, op_monotonic_ns()));
+    uint8_t x[FP_STREAM_EARLY];
+    size_t have = 0;
+    while (have < 2 + FP_PROOF_SIZE) {
+        turn();
+        ssize_t n = recv((int)b, x + have, 2 + FP_PROOF_SIZE - have, 0);
+        have += n > 0 ? (size_t)n : 0;
+    }
+    CHECK(op_u16(x) == FP_PROOF_SIZE && fp_attempt_match(p.b, x + 2, FP_PROOF_SIZE));
+    CHECK(fp_attempt_stream(p.b, b, x, have, op_monotonic_ns()));
+    UNTIL(won(p));
+    leave(p);
+    served();
+    /* The connection breaks: the session waits for another. */
+    CHECK(!shutdown((int)b, SHUT_RDWR));
+    UNTIL(state(sa) == FASTP2P_SESSION_RECOVERING && fp_peers_seeks(A.peers, "node-bravo", op_monotonic_ns()));
+    p = punch(84);
+    agree(p);
+    uint32_t wa, wb;
+    open_stream(p, &wa, &wb);
+    UNTIL(won(p));
+    leave(p);
+    UNTIL(state(sa) == FASTP2P_SESSION_OPEN);
+}
+/* More than the connection takes: nothing is lost, and nobody spins. */
+static void tcp_bulk(void) {
+    uint32_t wa, wb;
+    with_tcp = true;
+    session();
+    pair p = punch(85);
+    open_stream(p, &wa, &wb);
+    agree(p);
+    UNTIL(won(p));
+    leave(p);
+    served();
+    enum { TOTAL = 24 << 20 };
+    fastp2p_channel_options co = {.struct_size = sizeof(co), .id = 1, .kind = FASTP2P_CHANNEL_STREAM, .priority = FASTP2P_PRIORITY_BULK};
+    CHECK(!fastp2p_channel_open(sa, &co) && !fastp2p_channel_open(sb, &co));
+    static uint8_t out[65536], in[65536];
+    size_t sent = 0, got = 0;
+    uint64_t limit = op_monotonic_ns() + 20000 * MS;
+    while (got < TOTAL && op_monotonic_ns() < limit) {
+        while (sent < TOTAL) {
+            size_t n = sizeof(out) < TOTAL - sent ? sizeof(out) : TOTAL - sent;
+            for (size_t i = 0; i < n; ++i)
+                out[i] = (uint8_t)((sent + i) * 31 >> 3);
+            size_t done = 0;
+            (void)fastp2p_stream_write(sa, 1, out, n, &done, 0);
+            sent += done;
+            if (!done)
+                break;
+        }
+        turn();
+        size_t n;
+        while (!fastp2p_stream_read(sb, 1, in, sizeof(in), &n, 0) && n)
+            for (size_t i = 0; i < n; ++i, ++got)
+                CHECK(in[i] == (uint8_t)(got * 31 >> 3));
+    }
+    CHECK(got == TOTAL && stats().packets_lost < 20);
+    unsigned turns = 0;
+    for (uint64_t end = op_monotonic_ns() + 1000 * MS; op_monotonic_ns() < end; ++turns)
+        turn();
+    CHECK(turns < 400);
+}
+/* Which of the two the next punch uses. */
+static void takes_turns(void) {
+    static const bool expected[] = {false, false, true, false, false, true};
+    session();
+    for (unsigned i = 0; i < 6; ++i) {
+        uint64_t now = op_monotonic_ns();
+        with_tcp = fp_peers_tcp(A.peers, "node-bravo", now);
+        CHECK(with_tcp == expected[i]);
+        pair p = punch(191 + 2 * i); /* one inside the shared network does not count */
+        fp_attempt_local(p.a);
+        fp_attempt_free(p.a);
+        fp_attempt_free(p.b);
+        CHECK(fp_peers_tcp(A.peers, "node-bravo", now) == with_tcp);
+        p = punch(192 + 2 * i);
+        fp_attempt_free(p.a);
+        fp_attempt_free(p.b);
+    }
+    /* UDP is blocked here. It may still work inside a shared network, but once is enough. */
+    fp_peers_set_udp(A.peers, false);
+    fp_peers_moved(A.peers);
+    with_tcp = false;
+    CHECK(!fp_peers_tcp(A.peers, "node-bravo", op_monotonic_ns()));
+    pair p = punch(210);
+    fp_attempt_local(p.a);
+    fp_attempt_free(p.a);
+    fp_attempt_free(p.b);
+    CHECK(fp_peers_tcp(A.peers, "node-bravo", op_monotonic_ns()));
+    fp_peers_set_udp(A.peers, true);
+    CHECK(!fp_peers_tcp(A.peers, "node-bravo", op_monotonic_ns()));
+    /* The peer knows that UDP does not work there. */
+    fp_punch o = {.peer = "node-bravo", .key = test_public(bravo), .id = 211, .secret = secret, .initiator = true, .peer_no_udp = true};
+    fp_attempt *a = fp_attempt_new(A.peers, &o, op_monotonic_ns());
+    CHECK(a && fp_peers_tcp(A.peers, "node-bravo", op_monotonic_ns()));
+    fp_attempt_free(a);
+}
+
 int main(void) {
     static void (*const cases[])(void) = {own_sockets, shared_listener, restarted, given_up, becomes_shared, same_address, replaced,
-                                         relayed, relay_without_punch, relay_refused};
+                                         relayed, relay_without_punch, relay_refused,
+                                         framing, over_tcp, tcp_listener, tcp_bulk, takes_turns};
     proofs();
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
         up(&A, "node-alpha", 'a');
         up(&B, "node-bravo", bravo);
         cases[i]();
-        CHECK(A.notes || i == 3 || i == 5 || i == 9);
+        CHECK(A.notes || i == 3 || i == 5 || i == 9 || i == 10 || i == 14);
         release();
         if (service)
             fastp2p_listener_release(service);

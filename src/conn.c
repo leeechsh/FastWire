@@ -44,7 +44,7 @@ struct fp_conn {
     uint32_t first, last_id; /* highest path id in use */
     uint32_t moving;         /* path id whose outcome is open */
     uint32_t moving_to, route;
-    bool moving_now;
+    bool moving_now, stream;
     fastp2p_path_kind kind;
     int code;
     char reason[FASTP2P_REASON_MAX];
@@ -56,8 +56,10 @@ static slot *find(fp_conn *c, uint32_t handle) {
             return &c->slots[i];
     return NULL;
 }
-static int rank(fastp2p_path_kind kind) {
-    return kind == FASTP2P_PATH_LAN ? 3 : kind == FASTP2P_PATH_DIRECT ? 2 : kind == FASTP2P_PATH_NODE_RELAY ? 1 : 0;
+/* Where it goes counts more than how. */
+static int rank(const fp_carrier *k) {
+    int where = k->kind == FASTP2P_PATH_LAN ? 3 : k->kind == FASTP2P_PATH_DIRECT ? 2 : k->kind == FASTP2P_PATH_NODE_RELAY ? 1 : 0;
+    return where * 2 + !k->stream;
 }
 static bool usable(const fp_carrier *k) {
     return k && k->send && k->mtu >= 1200 + FP_CONN_HEAD;
@@ -178,7 +180,7 @@ static uint32_t take(fp_conn *c, const fp_carrier *k, uint64_t rtt, uint64_t now
         slot *s = &c->slots[i];
         if (s->handle)
             continue;
-        uint32_t handle = fp_pathset_add(&c->paths, rank(k->kind), rtt, now);
+        uint32_t handle = fp_pathset_add(&c->paths, rank(k), rtt, now);
         if (handle)
             *s = (slot){c, handle, *k};
         return handle;
@@ -210,6 +212,7 @@ fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
     fp_pathset_init(&c->paths, c->client, 0);
     c->first = c->route = take(c, &o->first, o->rtt, now);
     c->kind = o->first.kind;
+    c->stream = o->first.stream;
     opq_path first = path_of(find(c, c->first), c->last_id);
     if (!(c->q = opq_new_routed(&first, !c->client, o->key, c->peer_key))) {
         free(c);
@@ -325,8 +328,9 @@ static void look(fp_conn *c) {
         return;
     const slot *s = at->user;
     c->kind = s->carrier.kind;
+    c->stream = s->carrier.stream;
     c->route = s->handle;
-    fp_link_moved(c->link, c->kind, c->route);
+    fp_link_moved(c->link, c->kind, c->stream, c->route);
 }
 int fp_conn_service(fp_conn *c, uint64_t now) {
     if (c->ended)
@@ -380,5 +384,6 @@ fp_conn_status fp_conn_get(const fp_conn *c, uint64_t now) {
     s.seek = p.seek;
     s.recovering = p.state != FP_PATHSET_UP;
     s.relayed = c->kind == FASTP2P_PATH_SITE_RELAY;
+    s.stream = c->stream;
     return s;
 }

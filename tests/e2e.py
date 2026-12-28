@@ -433,11 +433,11 @@ class Network:
 
 
 class Between:
-    """Two engines, their networks and the gateway."""
+    """Two engines, their networks and the gateway. tcp: whether it works."""
 
     def __init__(self, bench):
         self.networks = {name: Network() for name in NAMES}
-        self.bench, self.pairs, self.paths_age, self.lose, self.direct = bench, {}, 0, 0, True
+        self.bench, self.pairs, self.paths_age, self.lose, self.direct, self.tcp = bench, {}, 0, 0, True, False
         self.ports = {name: self.to_gateway(n) for name, n in self.networks.items()}
         bench.gateway.edit = self.edit
 
@@ -474,7 +474,10 @@ class Between:
         return server.getsockname()[1]
 
     def edit(self, sub, body):
-        """Give each end a port of ours instead of the one of its peer."""
+        """Give each end a port of ours instead of the one of its peer. For TCP
+        there is none: it works past us, or not at all."""
+        if self.bench.gateway.live[body["id"]][3]:
+            return body if self.tcp else None
         if sub == 1 and self.lose:
             self.lose -= 1
             return None
@@ -644,6 +647,15 @@ def relay(first):
         time.sleep(3)
         c.between.direct = True
         c.path("direct", 25)
+        return c.kept(500)
+
+    def tcp_instead(c):
+        """UDP works for each of them, but not between them."""
+        c.between.tcp = True
+        c.keep()
+        c.path("site", 1)
+        c.path("tcp_direct", 45)
+        check(c.b.gateway.over_tcp == 1, f"{c.b.gateway.over_tcp} times with TCP")
         return c.kept(500)
 
     def site_restarts(c):
@@ -825,6 +837,7 @@ def relay(first):
         "both at once": (both_at_once, {}),
         "the direct path dies and comes back": (direct_dies, {"direct": True}),
         "a direct path later": (direct_later, {}),
+        "only TCP works between them": (tcp_instead, {}),
         "the site starts again": (site_restarts, {}),
         "the connections to the site go silent": (silent_connections, {}),
         "one of two sites stops": (one_of_two, {"sites": 2}),
@@ -851,6 +864,75 @@ def relay(first):
             return check_case(c)
         except BaseException:
             print(c.out(), [getattr(s, "why", None) for s in c.sites])
+            c.b.show()
+            raise
+        finally:
+            c.b.close()
+    together([(what, lambda i=i, how=how: case(i, *how)) for i, (what, how) in enumerate(cases.items())])
+
+
+def tcp(first):
+    """The gateway never answers over UDP, so both ends find that UDP is blocked."""
+
+    def known(c):
+        """Both have measured, as they have long before most connections."""
+        c.start()
+        c.b.until("the reports", lambda: all(c.b.gateway.online[n].report.get("udpBlocked") == 1 for n in NAMES), 15)
+
+    def kept(c):
+        known(c)
+        c.b.say(alpha, "keep")
+        c.b.until("a session", lambda: "keeping" in c.out())
+        c.path("tcp_direct", 20)
+        check(c.b.gateway.over_tcp == c.b.gateway.meetings, "a punch with UDP")
+        check(c.paths() in (["tcp_direct"], ["site", "tcp_direct"][-1 - len(c.sites):]), f"paths {c.paths()}")
+        return c.kept(800)
+
+    def both_at_once(c):
+        known(c)
+        took = max(c.b.call(alpha, bravo))
+        made = [c.b.log(n).count("connecting directly over TCP") for n in NAMES]
+        check(made == [1, 1] and c.b.gateway.meetings == 1, f"{made} connections in {c.b.gateway.meetings} rendezvous")
+        return took
+
+    def not_known(c):
+        c.start()
+        return c.b.call(alpha)[0]
+
+    def restarted(c):
+        known(c)
+        c.b.call(alpha)
+        c.b.kill(bravo)
+        c.b.start(bravo, "call", alpha, port=None, env=c.env)
+        c.b.until("sign-in", lambda: c.b.gateway.signed_in == 3)
+        took = c.b.call(bravo)[0]
+        c.b.call(alpha)
+        return took
+
+    def forwards(c):
+        port, bulk, target = free_port(), free_port(), echo()
+        c.start([rule(port, target), rule(bulk, target)])
+        ride = Ride(port)
+        transfer(bulk, 32 << 20)
+        check("connecting directly over TCP" in c.b.log(alpha), "it was not TCP")
+        return ride.end()
+
+    cases = {
+        "forwards over TCP": (forwards, 0),
+        "before anybody has measured": (not_known, 0),
+        "straight over TCP": (kept, 0),
+        "a relay first, then TCP": (kept, 1),
+        "both at once over TCP": (both_at_once, 0),
+        "the peer starts again over TCP": (restarted, 0),
+    }
+
+    def case(number, how, sites):
+        c = Case(first, number, sites=sites)
+        c.b.gateway.edit, c.b.gateway.apart = lambda sub, body: body, True
+        try:
+            return how(c)
+        except BaseException:
+            print(c.out())
             c.b.show()
             raise
         finally:
@@ -1091,12 +1173,12 @@ def main():
         raise SystemExit("openssl is needed to make a certificate")
     with tempfile.TemporaryDirectory(prefix="fastwire-") as d:
         try:
-            Probes()
+            Probes(udp=sys.argv[2:3] != ["tcp"])
         except OSError as e:
             raise SystemExit(f"ports 27180-27183 on 127.0.0.1 are needed: {e}")
         b = Bench(program, openssl, Path(d))
         try:
-            {"sessions": sessions, "recovery": recovery, "relay": relay, "mesh": mesh, "rate": rate}.get("".join(sys.argv[2:3]), forwards)(b)
+            {"sessions": sessions, "recovery": recovery, "relay": relay, "tcp": tcp, "mesh": mesh, "rate": rate}.get("".join(sys.argv[2:3]), forwards)(b)
         except BaseException:
             b.show()
             raise

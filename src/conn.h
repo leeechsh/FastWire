@@ -19,6 +19,7 @@ typedef struct fp_conn fp_conn;
 /* One working way to the peer, such as a punched socket. */
 typedef struct {
     fastp2p_path_kind kind;
+    bool stream; /* TCP between the two: a lost packet delays all that follow */
     size_t mtu; /* largest packet, at least 1200 + FP_CONN_HEAD */
     /* 0 sent or lost, 1 busy (offered again), 2 larger than the path allows. */
     int (*send)(void *user, const uint8_t *packet, size_t size);
@@ -74,6 +75,7 @@ typedef struct {
     bool seek;       /* find a new carrier, keep the old ones */
     bool recovering;
     bool relayed;    /* open, over a relay site now */
+    bool stream;     /* open, over a carrier that is a stream */
     bool ended;
     int code;        /* once ended. 0: idle, or closed by the peer */
     const char *reason;

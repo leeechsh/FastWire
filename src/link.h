@@ -84,8 +84,9 @@ void fp_link_requeue(fp_link *);
 void fp_link_free(fp_link *, int code, const char *reason);
 bool fp_link_busy(fp_link *, uint64_t *grace, uint64_t now);
 void fp_link_recover(fp_link *, bool recovering, uint64_t silent, uint64_t now);
-/* route: changes whenever traffic moves to another way of the same kind. */
-void fp_link_moved(fp_link *, fastp2p_path_kind path, uint32_t route);
+/* stream: TCP between the two. route: changes whenever traffic moves to
+ * another way of the same kind. */
+void fp_link_moved(fp_link *, fastp2p_path_kind path, bool stream, uint32_t route);
 void fp_link_service(fp_link *, uint64_t now);
 
 /* For the services. */
@@ -95,6 +96,7 @@ const char *fp_link_peer(const fp_link *);
 const uint8_t *fp_link_key(const fp_link *);
 bool fp_link_server(const fp_link *);
 fastp2p_path_kind fp_link_path(const fp_link *, uint32_t *route);
+bool fp_link_stream(const fp_link *);
 /* Not from inside QUIC. index: as given to attach(). -1: not now. */
 int fp_link_open(fp_link *, unsigned index, void *stream, int64_t *sid);
 

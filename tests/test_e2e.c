@@ -154,8 +154,12 @@ static void show_path(fastp2p_session *s, int *last) {
     static const char *const names[] = {"none", "lan", "direct", "node", "site"};
     fastp2p_session_stats stats = {.struct_size = sizeof(stats)};
     CHECK(fastp2p_session_get_stats(s, &stats));
-    if ((int)stats.path != *last)
-        printf("path %s\n", names[*last = (int)stats.path]);
+    bool tcp = stats.transport == FASTP2P_TRANSPORT_TCP;
+    CHECK(stats.datagrams_native == !tcp);
+    if ((int)stats.path + 10 * tcp != *last) {
+        *last = (int)stats.path + 10 * tcp;
+        printf("path %s%s\n", tcp ? "tcp_" : "", names[stats.path]);
+    }
 }
 /* Numbers go out in a stream all the time and must come back, each once and
  * in order, whatever happens to the network. */

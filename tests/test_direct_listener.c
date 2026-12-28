@@ -544,13 +544,11 @@ bool fake_mesh_get(const fp_mesh *m, unsigned i, fp_mesh_status *out, uint64_t n
     *out = i < 2 ? members[i] : (fp_mesh_status){0};
     return out->traffic != NULL;
 }
-bool fake_peers_address(const fp_peers *p, const char *name, op_socket *fd, op_addr *out) {
+bool fake_peers_address(const fp_peers *p, const char *name, fp_peers_direct *out) {
     (void)p;
     if (strcmp(name, "peer-a") || member_fd < 0)
         return false;
-    if (fd)
-        *fd = member_fd;
-    *out = member_at;
+    *out = (fp_peers_direct){.fd = member_fd, .remote = member_at};
     return true;
 }
 static int no_packets(void *arg, uint8_t *packet, size_t cap) {
@@ -980,7 +978,8 @@ static void test_private_proof(void) {
             t->server = i;
             t->fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
             t->priv_sidecar_mode = 1;
-            assert((t->attempt = fp_attempt_new(c[i]->peers, names[!i], test_public('a' + !i), t->id, secret, !i, mono())));
+            fp_punch p = {.peer = names[!i], .key = test_public('a' + !i), .id = t->id, .secret = secret, .initiator = !i};
+            assert((t->attempt = fp_attempt_new(c[i]->peers, &p, mono())));
             fp_attempt_agree(t->attempt, 0, mono());
         }
         tunnel *a = &c[0]->tunnels[0], *b = &c[1]->tunnels[0];

@@ -41,8 +41,8 @@ static int send_relay(void *user, const uint8_t *d, size_t n) { return frame_out
 static void closed_direct(void *user) { ((end *)user)->handle[DIRECT] = 0; }
 static void closed_relay(void *user) { ((end *)user)->handle[RELAY] = 0; }
 static fp_carrier carrier_of(end *e, int kind) {
-    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, 1500, send_direct, closed_direct, e}
-                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, 1284, send_relay, closed_relay, e};
+    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, false, 1500, send_direct, closed_direct, e}
+                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, false, 1284, send_relay, closed_relay, e};
 }
 static const char *secrets[] = {"one secret for both ends 0123456", "two secret for both ends 0123456",
                                 "3rd secret for both ends 0123456", "4th secret for both ends 0123456"};

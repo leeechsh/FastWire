@@ -90,7 +90,7 @@ endif()
 set_target_properties(fastp2p_port_mapping PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/peer/fp_route_stats.c
-  core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/relay_udp.c src/conn.c
+  core/pathset/fp_pathset.c src/proof.c src/peers.c src/tcp_stream.c src/relay.c src/relay_udp.c src/conn.c
   src/client.c src/link.c src/forward.c src/mesh.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c src/enroll.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
@@ -238,7 +238,7 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
     add_test(NAME quic-path COMMAND test-quic-path)
     set_tests_properties(quic-path PROPERTIES TIMEOUT 60)
     # Punch proofs, and what follows a punch, over real sockets.
-    add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/conn.c src/link.c src/session.c src/session_key.c
+    add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/tcp_stream.c src/conn.c src/link.c src/session.c src/session_key.c
                    src/secure.c src/wire.c core/pathset/fp_pathset.c)
     target_compile_definitions(test-punch PRIVATE FASTP2P_STATIC)
     target_link_libraries(test-punch PRIVATE fastp2p_quic ${FASTP2P_JSON_TARGET} Threads::Threads)
@@ -281,7 +281,8 @@ if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND UNIX AND NOT ANDROID AND NOT CMAK
   add_test(NAME e2e-sessions COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> sessions)
   add_test(NAME e2e-recovery COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> recovery)
   add_test(NAME e2e-relay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> relay)
-  set_tests_properties(e2e e2e-sessions e2e-recovery e2e-relay e2e-mesh PROPERTIES TIMEOUT 240 RESOURCE_LOCK probe-ports)
+  add_test(NAME e2e-tcp COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> tcp)
+  set_tests_properties(e2e e2e-sessions e2e-recovery e2e-relay e2e-tcp e2e-mesh PROPERTIES TIMEOUT 240 RESOURCE_LOCK probe-ports)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME netns-recovery COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/netns.py" $<TARGET_FILE:test-e2e>)
     set_tests_properties(netns-recovery PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)

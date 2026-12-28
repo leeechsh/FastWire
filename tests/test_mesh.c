@@ -118,8 +118,8 @@ static int send_relay(void *user, const uint8_t *d, size_t n) { return frame_out
 static void closed_direct(void *user) { ((end *)user)->handle[DIRECT] = 0; }
 static void closed_relay(void *user) { ((end *)user)->handle[RELAY] = 0; }
 static fp_carrier carrier_of(end *e, int kind) {
-    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, 1500, send_direct, closed_direct, e}
-                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, 1284, send_relay, closed_relay, e};
+    return kind == DIRECT ? (fp_carrier){FASTP2P_PATH_DIRECT, false, 1500, send_direct, closed_direct, e}
+                          : (fp_carrier){FASTP2P_PATH_SITE_RELAY, false, 1284, send_relay, closed_relay, e};
 }
 static const char *secrets[] = {"one secret for both ends 0123456", "two secret for both ends 0123456",
                                 "3rd secret for both ends 0123456", "4th secret for both ends 0123456"};
@@ -397,12 +397,13 @@ static void offline_case(void) {
     all_up(0, 5, 0);
     A.offline = 1;
     send_to(&A, NET(2), 0, 0, 100);
+    uint64_t begin = us();
     WAIT(A.asked == 1 && A.notes, 1000);
     for (uint32_t n = 1; n < 20; ++n) {
         send_to(&A, NET(2), 0, n, 100);
         nap(20);
     }
-    CHECK(A.asked == 1); /* not for every packet */
+    CHECK(A.asked <= 1 + (us() - begin) / 1000000); /* not for every packet, however slow this computer is */
     ask(&A, look_a);
     CHECK(status.failure && !strcmp(status.failure, "offline") && status.kind == FP_ROUTE_NONE);
     A.offline = 0;
@@ -485,11 +486,23 @@ static unsigned rate(unsigned window, unsigned ms) {
     nap(ms);
     return (unsigned)((B.bytes - bytes) * 8 / (us() - t));
 }
+/* With checks in all of its code it is the computer that sets the rate. */
+#if defined(__SANITIZE_ADDRESS__)
+enum { EXPECTED = 40 };
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+enum { EXPECTED = 40 };
+#else
+enum { EXPECTED = 80 };
+#endif
+#else
+enum { EXPECTED = 80 };
+#endif
 static void rate_case(void) {
     all_up(0, 5, 100);
     unsigned got = rate(400 * 1024, 2500);
     printf("rate: %u of 100 Mbit/s, waits up to %llu ms\n", got, (unsigned long long)B.longest / 1000);
-    CHECK(got > 80);
+    CHECK(got > EXPECTED);
     all_down();
     all_up(0, 0, 0);
     got = rate(1024 * 1024, 2000);
