@@ -5,7 +5,8 @@
  *     send ADDRESS COUNT      UDP packets, one every 5 ms, that must be answered
  *     rate ADDRESS MS KB      as much as goes with so many KB under way
  *     mesh JSON               another configuration
- *     report                  what the client says about the network */
+ *     report                  what the client says about the network
+ *     cut                     with tests/cut.c preloaded: lose the path */
 #include "fastp2p_service.h"
 #include "fastp2p_session.h"
 #include <arpa/inet.h>
@@ -36,6 +37,7 @@ static unsigned back;
 static uint32_t came, reached, reached_then; /* packets of a rate: here, and there */
 static uint64_t said_at;
 static bool *seen;
+static float *times; /* ms, of those that came back */
 
 static uint64_t now_us(void) {
     struct timespec t;
@@ -83,7 +85,7 @@ static int read_ip(void *user, uint8_t *p, size_t capacity) {
     if (!window && number < wanted && now_us() >= next_at) {
         next_at = now_us() + 5000;
         int size = number % 2 ? MTU : HEAD + (int)(number * 37 % (MTU - HEAD));
-        return make(p, target, BACK, number++, 0, size);
+        return make(p, target, BACK, number++, now_us(), size);
     }
     return 0;
 }
@@ -103,7 +105,7 @@ static int write_ip(void *user, const uint8_t *p, size_t size) {
     if (port == REPLY) {
         if (from == target && n < wanted && !seen[n]) {
             seen[n] = true;
-            ++back;
+            times[back++] = (float)(now - total) / 1000;
             gap = last_at && now - last_at > gap ? now - last_at : gap;
             last_at = now;
         }
@@ -117,6 +119,10 @@ static int write_ip(void *user, const uint8_t *p, size_t size) {
         ++tail;
     }
     return 0;
+}
+static int order(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
 }
 static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
     (void)c;
@@ -138,6 +144,8 @@ static void command(fastp2p_client *c, char *line) {
     if (!strncmp(line, "mesh ", 5)) {
         mesh(c, line + 5);
         puts("configured");
+    } else if (!strcmp(line, "cut")) {
+        raise(SIGUSR1);
     } else if (!strcmp(line, "report")) {
         char *text = fastp2p_client_report(c, FASTP2P_REPORT_NETWORK);
         printf("report %s\n", text);
@@ -152,7 +160,9 @@ static void command(fastp2p_client *c, char *line) {
         wanted = b ? 0 : a;
         ends_at = b ? begun + a * 1000ull : 0;
         free(seen);
+        free(times);
         seen = calloc(a, sizeof(*seen));
+        times = calloc(a, sizeof(*times));
     }
 }
 int main(int argc, char **argv) {
@@ -194,7 +204,9 @@ int main(int argc, char **argv) {
                    100 - 100. * (reached - reached_then) / (double)(number - marked));
             window = 0;
         } else if (wanted && (back == wanted || (number == wanted && now > next_at + 2000000))) {
-            printf("answered %u of %u in %u ms, longest gap %u ms\n", back, wanted, (unsigned)((now - begun) / 1000), (unsigned)(gap / 1000));
+            qsort(times, back, sizeof(*times), order);
+            printf("answered %u of %u in %u ms, longest gap %u ms, half within %.1f ms, 95%% within %.1f ms\n", back, wanted,
+                   (unsigned)((now - begun) / 1000), (unsigned)(gap / 1000), back ? times[back / 2] : 0, back ? times[back * 95 / 100] : 0);
             wanted = number = 0;
         }
     }

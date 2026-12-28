@@ -2,7 +2,8 @@
  * over the network. Preloaded, it watches outgoing UDP. After SIGUSR1, nothing
  * more leaves for the addresses that got something from the same socket in the
  * last seconds. New sockets and new addresses work, as after a change of
- * network. The gateway in CUT_KEEP (IPv4) stays reachable.
+ * network. The gateway in CUT_KEEP (IPv4) stays reachable. With CUT_ALL set, no
+ * UDP leaves at all, from the start, as in a network that blocks it.
  *
  *   cc -shared -fPIC -o cut.so tests/cut.c -ldl     LD_PRELOAD=./cut.so
  *   cc -dynamiclib -o cut.so tests/cut.c            DYLD_INSERT_LIBRARIES=./cut.so */
@@ -28,6 +29,7 @@ static flow flows[FLOWS];
 static unsigned next;
 static volatile sig_atomic_t cut;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int all;
 static struct in6_addr spared;
 #ifdef __APPLE__
 #define REAL(name) name
@@ -65,6 +67,7 @@ __attribute__((constructor)) static void begin(void) {
     in_port_t port;
     if (text && inet_pton(AF_INET, text, &gateway->sin_addr) == 1)
         address((struct sockaddr *)&storage, &spared, &port);
+    all = getenv("CUT_ALL") != NULL;
     signal(SIGUSR1, on_cut);
 }
 /* Whether this packet must not leave. */
@@ -76,6 +79,8 @@ static int dead(int fd, const struct sockaddr *sa) {
     socklen_t size = sizeof(kind);
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &size) || kind != SOCK_DGRAM)
         return 0;
+    if (all)
+        return 1;
     size = sizeof(peer);
     if (!sa && !getpeername(fd, (struct sockaddr *)&peer, &size))
         sa = (struct sockaddr *)&peer;

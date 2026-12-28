@@ -28,7 +28,10 @@ for relay sites.
 
 `keep` > 0 instead cuts the addresses of a session that often, with the new
 engine only, and times its recovery. It needs cut.so in `dir`, see tests/cut.c.
-`"send": ["media", 12, 6000]` or `["bulk", 10]` measures what a session carries.
+`"send": ["media", 12, 6000]` or `["bulk", 10]` measures what a session carries,
+`["forward", 6, 0]` what a forwarded port does, and `["forwardkeep", 3]` how a
+forwarded connection survives cuts. Both engines can do the last two.
+No UDP leaves the devices in `no_udp`. This needs cut.so too.
 """
 import json
 from pathlib import Path
@@ -40,11 +43,12 @@ import threading
 import time
 
 ENGINES = ("old", "new")
+PRELOAD = "LD_PRELOAD=./cut.so DYLD_INSERT_LIBRARIES=./cut.so"
 
 
 class Device:
-    def __init__(self, name, spec):
-        self.name, self.dir, self.host = name, spec["dir"], spec.get("ssh")
+    def __init__(self, name, spec, stamp):
+        self.name, self.dir, self.host, self.stamp = name, spec["dir"], spec.get("ssh"), stamp
 
     def command(self, script):
         return ["ssh", "-o", "BatchMode=yes", self.host, script] if self.host else ["sh", "-c", script]
@@ -55,8 +59,8 @@ class Device:
 
     def script(self, engine, node, arguments, before=""):
         """Make the configuration of this node, run, and remove it."""
-        return (f"umask 077; cd {shlex.quote(self.dir)} && sed s/@NODE@/{node}/ rn.json > {node}.json && "
-                f"{{ FASTPEER_SITE_CA=rn-site.pem {before} ./test-realnet-{engine} {node}.json rn.pem {arguments}; }}")
+        return (f"umask 077; cd {shlex.quote(self.dir)} && sed s/@NODE@/{node}/ rn{self.stamp}.json > {node}.json && "
+                f"{{ FASTPEER_SITE_CA=rn{self.stamp}-site.pem {before} ./test-realnet-{engine} {node}.json rn{self.stamp}.pem {arguments}; }}")
 
 
 def lines(text):
@@ -67,6 +71,7 @@ def lines(text):
             if "back" in value:
                 found.setdefault("back", []).append(value["back"])
                 found.setdefault("over", []).append(value.get("over"))
+                found.setdefault("kept", []).append(value.get("kept", 1))
                 if value["back"] is None:
                     found["lost"] = value
             elif "direct_again" in value:
@@ -80,14 +85,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # clean up then too
     plan, out = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    devices = {n: Device(n, s) for n, s in plan["devices"].items()}
+    stamp = plan.get("stamp") or f"{int(time.time()) % 100000:05d}"
+    devices = {n: Device(n, s, stamp) for n, s in plan["devices"].items()}
     config = json.loads(Path(plan["config"]).read_text())
     host = config["network"]["ServerHost"]
     config = {"network": {**config["network"], "Node": "@NODE@", "AutoNode": False, "AutoPortMapping": False},
               "apps": []}
     ca = Path(plan["ca"]).read_text()
     used = {n for r in plan["rounds"] for pair in r for n in pair}
-    stamp = plan.get("stamp") or f"{int(time.time()) % 100000:05d}"
     engines = plan.get("engines") or (ENGINES[1:] if plan.get("keep") else ENGINES)
     answerers, results, lock = [], [], threading.Lock()
 
@@ -96,14 +101,18 @@ def main():
         arguments, before = f"call {answerer(b, engine)}", ""
         if plan.get("keep"):
             arguments = f"keep {answerer(b, engine)} {plan['keep']}"
-            before = f"CUT_KEEP={host} LD_PRELOAD=./cut.so DYLD_INSERT_LIBRARIES=./cut.so"
+            before = f"CUT_KEEP={host} {PRELOAD}"
         if plan.get("send"):
             what, *numbers = plan["send"]
             arguments = " ".join(map(str, (what, answerer(b, engine), *numbers)))
+            if what == "forwardkeep":
+                before = f"CUT_KEEP={host} {PRELOAD}"
+        if a.name in plan.get("no_udp", ()):
+            before = f"CUT_ALL=1 {PRELOAD}"
         script = a.script(engine, node, arguments, before) + f"; rm -f {node}.json"
         try:
             p = subprocess.run(a.command(script), capture_output=True, text=True, errors="replace",
-                               stdin=subprocess.DEVNULL, timeout=90 + 80 * plan.get("keep", 0))
+                               stdin=subprocess.DEVNULL, timeout=180 + 80 * (plan.get("keep") or (plan.get("send") or [""])[0] == "forwardkeep" and plan["send"][1]))
             result, log = lines(p.stdout), p.stderr
         except subprocess.TimeoutExpired as e:
             result, log = {"stuck": True}, (e.stderr or b"").decode(errors="replace")
@@ -128,14 +137,15 @@ def main():
 
     try:
         for n in used:
-            devices[n].put("rn.json", json.dumps(config))
-            devices[n].put("rn.pem", ca)
-            devices[n].put("rn-site.pem", Path(plan.get("site_ca") or plan["ca"]).read_text())
+            devices[n].put(f"rn{stamp}.json", json.dumps(config))
+            devices[n].put(f"rn{stamp}.pem", ca)
+            devices[n].put(f"rn{stamp}-site.pem", Path(plan.get("site_ca") or plan["ca"]).read_text())
             for engine in engines:
                 node = answerer(devices[n], engine)
                 # Ends when this script does, also if that is killed.
                 script = devices[n].script(engine, node, f"answer > {node}.out 2> {node}.log < /dev/null & "
-                                                         "p=$!; cat > /dev/null; kill $p")
+                                                         "p=$!; cat > /dev/null; kill $p",
+                                           f"CUT_ALL=1 {PRELOAD}" if n in plan.get("no_udp", ()) else "")
                 answerers.append(subprocess.Popen(devices[n].command(script), stdin=subprocess.PIPE))
         time.sleep(12)
         for r in plan["rounds"]:
@@ -154,7 +164,7 @@ def main():
             for engine in engines:
                 log = subprocess.run(d.command(f"cat {d.dir}/{answerer(d, engine)}.log"), capture_output=True).stdout
                 (out / f"{answerer(d, engine)}.log").write_bytes(log)
-            subprocess.run(d.command(f"cd {shlex.quote(d.dir)} && rm -f rn.json rn.pem rn-site.pem rn{stamp}-*"))
+            subprocess.run(d.command(f"cd {shlex.quote(d.dir)} && rm -f rn{stamp}.json rn{stamp}.pem rn{stamp}-*"))
     report(results)
 
 
@@ -168,6 +178,14 @@ def report(results):
         if took:
             text += (f", ms median {middle(took)}, worst {max(took)}, path {sorted({r['path'] for r in mine if 'path' in r})}"
                      f", rtt {middle([r['rtt'] for r in mine if 'rtt' in r])}")
+        for name in "tcp", "udp", "tcp_up", "tcp_down":
+            all_ = [r[name] for r in mine if r.get(name)]
+            if all_:
+                text += (f"\n    {name}: ms p50 {[r['p50'] for r in all_]}, p95 {[r['p95'] for r in all_]}, "
+                         f"came {sum(r['came'] for r in all_)}/{sum(r['sent'] for r in all_)}")
+        for name in "up", "down":
+            if any(name in r for r in mine):
+                text += f"\n    {name}: Mbit/s {[r.get(name) for r in mine]}"
         direct = [r.get("direct", r["open"]) for r in mine if r.get("open") is not None and "path" in r]
         if any("direct" in r for r in mine):
             ok = [d for d in direct if d is not None]
@@ -179,6 +197,8 @@ def report(results):
             over = [o for r in mine for o in r.get("over", ())]
             later = [d for r in mine for d in r.get("direct_again", ())]
             text += f", over a relay {over.count(4)}, direct again after {later}"
+            if kept := [k for r in mine for k in r.get("kept", ())]:
+                text += f", connection kept {kept.count(1)}"
         print(text)
 
 
