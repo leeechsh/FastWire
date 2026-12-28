@@ -203,6 +203,12 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
       add_test(NAME conn-${case} COMMAND test-conn ${case})
       set_tests_properties(conn-${case} PROPERTIES TIMEOUT 60)
     endforeach()
+    # What our build of ngtcp2 must do when a connection moves.
+    add_executable(test-quic-path tests/test_quic_path.c)
+    target_link_libraries(test-quic-path PRIVATE fastp2p_quic)
+    target_include_directories(test-quic-path PRIVATE src)
+    add_test(NAME quic-path COMMAND test-quic-path)
+    set_tests_properties(quic-path PROPERTIES TIMEOUT 60)
     # Punch proofs, and what follows a punch, over real sockets.
     add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/conn.c src/session.c src/session_key.c
                    src/secure.c src/wire.c core/pathset/fp_pathset.c)

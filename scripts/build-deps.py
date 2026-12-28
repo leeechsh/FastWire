@@ -87,17 +87,48 @@ for name,item in manifest.items():
         if extracted!=destination: extracted.rename(destination)
     paths[name]=destination/item.get('source', '')
 
+def patch(source,old,fixed):
+    text=source.read_text()
+    if text.count(fixed)==1: return
+    if text.count(old)!=1: raise SystemExit('Unexpected dependency source: '+str(source))
+    source.write_text(text.replace(old,fixed))
+
 # json-c 0.18 compares a signed char with 0x1f in strict string parsing,
 # incorrectly classifying UTF-8 high bytes as control characters. Keep strict
 # parsing and fix that byte comparison, deterministically for every target.
-tokener=paths['json-c']/'json_tokener.c'
-text=tokener.read_text()
-old='(tok->flags & JSON_TOKENER_STRICT) && c <= 0x1f'
-fixed='(tok->flags & JSON_TOKENER_STRICT) && (unsigned char)c <= 0x1f'
-if text.count(old)==1:
-    tokener.write_text(text.replace(old,fixed))
-elif text.count(fixed)!=1:
-    raise SystemExit('Unexpected json-c strict UTF-8 parser source')
+patch(paths['json-c']/'json_tokener.c','(tok->flags & JSON_TOKENER_STRICT) && c <= 0x1f',
+      '(tok->flags & JSON_TOKENER_STRICT) && (unsigned char)c <= 0x1f')
+# ngtcp2 shortens packet numbers to one byte when acknowledgements come quickly.
+# That allows for 128 packets out of order. During a move between two paths, one
+# may be ahead by thousands: the check of a slow path could then never succeed,
+# and what a slow path still delivers was lost. Three bytes allow for 8 million.
+patch(paths['ngtcp2']/'lib/ngtcp2_conn.c',
+      '  if (n > 0xFFFF) {\n    return 3;\n  }\n  if (n > 0xFF) {\n    return 2;\n  }\n  return 1;\n',
+      '  /* FastWire: not shorter */\n  return 3;\n')
+# It also ends connection ids after a few round trips of the current path. When
+# that is a fast one, the news of it overtakes packets on a slow path, which are
+# then ignored. Wait at least as long as for the check of a path.
+for old in ('  ngtcp2_duration pto = conn_compute_pto(conn, &conn->pktns);\n  ngtcp2_scid *scid;\n',
+            '  pto = conn_compute_pto(conn, &conn->pktns);\n\n  assert(!(conn->flags & NGTCP2_CONN_FLAG_PPE_PENDING));\n'):
+    patch(paths['ngtcp2']/'lib/ngtcp2_conn.c',old,old.replace('conn_compute_pto(conn, &conn->pktns)',
+          'ngtcp2_max_uint64(conn_compute_pto(conn, &conn->pktns),\n'
+          '                          conn_compute_initial_pto(conn, &conn->pktns))'))
+
+# On a path that is not proven yet, a server may send three times what it got.
+# At that limit ngtcp2 stops the retransmission timer, and nothing started it
+# again. If the acknowledgements were lost as well, the server, its window full,
+# never sent anything any more.
+old='    if (!conn->pktns.rtb.probe_pkt_left && conn_cwnd_is_zero(conn)) {\n      destlen = 0;\n'
+patch(paths['ngtcp2']/'lib/ngtcp2_conn.c',old,"""    /* FastWire: the limit may have stopped it */
+    if (conn->server && conn->state == NGTCP2_CS_POST_HANDSHAKE &&
+        cstat->loss_detection_timer == UINT64_MAX &&
+        conn->pktns.rtb.num_pto_eliciting &&
+        ((conn->dcid.current.flags & NGTCP2_DCID_FLAG_PATH_VALIDATED) ||
+         conn_server_tx_left(conn, &conn->dcid.current))) {
+      ngtcp2_conn_set_loss_detection_timer(conn, ts);
+    }
+
+"""+old)
 
 environment=os.environ.copy()
 environment['PKG_CONFIG_LIBDIR']=str(prefix/'lib/pkgconfig')
