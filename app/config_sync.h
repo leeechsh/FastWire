@@ -3,10 +3,8 @@
 #include "fastp2p.h"
 #include <json-c/json.h>
 #define FP_CONFIG_RELOAD 75
-void fp_client_event(fastp2p_client *client, const char *message);
-static inline const char *fp_config_ack_state(int result) {
-    return result < 0 ? "failed" : result ? "saved" : "applied";
-}
+/* Receives short progress notes for the event log. Set once at startup. */
+void fp_config_sync_set_log(void (*log)(fastp2p_client *client, const char *message));
 int fp_config_sync_persist_node(const char *node);
 /* Borrowed until the next configuration change on the owning thread. */
 json_object *fp_config_sync_apps(void);

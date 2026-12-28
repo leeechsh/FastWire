@@ -105,12 +105,12 @@ func TestOutdatedComparesReleases(t *testing.T) {
 
 // The tray looks for the service under the name the core registers.
 func TestWindowsServiceName(t *testing.T) {
-	src, err := os.ReadFile("../../../src/service.c")
+	src, err := os.ReadFile("../../../app/service.c")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(src), "#define SERVICE_TITLE L\""+windowsService+"\"\n") {
-		t.Fatalf("src/service.c does not register the %q service", windowsService)
+		t.Fatalf("app/service.c does not register the %q service", windowsService)
 	}
 }
 

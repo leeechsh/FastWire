@@ -1,8 +1,9 @@
 // The control server can request a check, never select the origin, executable
-// path, digest, redirect target or arguments. Only the CLI links this module.
+// path, digest, redirect target or arguments.
 #include "github_update.h"
 #include "update.h"
-#include "wire.h"
+#include "json_text.h"
+#include <curl/curl.h>
 #include <openssl/evp.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@
 #define FP_REPOSITORY "leeechsh/fastpeer"
 #define FP_API "https://api.github.com/repos/" FP_REPOSITORY "/releases/latest"
 #define FP_DOWNLOAD "https://github.com/" FP_REPOSITORY "/releases/download/"
-#define FP_MAX_JSON OP_FRAME_LIMIT
+#define FP_MAX_JSON (1024u * 1024u)
 #define FP_MAX_BINARY (128u << 20)
 #ifndef FP_RELEASE_TAG
 #define FP_RELEASE_TAG ""
@@ -97,8 +98,19 @@ int fp_github_enabled(void) {
            parse_tag(fp_release_tag(), version) && fp_update_managed();
 }
 
+static json_object *field(json_object *o, const char *name) {
+    json_object *v = NULL;
+    if (o)
+        json_object_object_get_ex(o, name, &v);
+    return v;
+}
+static uint64_t integer_field(json_object *o, const char *name) {
+    json_object *v = field(o, name);
+    return json_object_is_type(v, json_type_int) ? json_object_get_uint64(v) : 0;
+}
+
 static const char *string_field(json_object *o, const char *name) {
-    json_object *s = op_get(o, name);
+    json_object *s = field(o, name);
     if (!json_object_is_type(s, json_type_string)) return "";
     const char *text = json_object_get_string(s);
     return text && strlen(text) == (size_t)json_object_get_string_len(s) ? text : "";
@@ -107,8 +119,8 @@ static const char *string_field(json_object *o, const char *name) {
 int fp_github_order(json_object *order, const char *current) {
     return json_object_is_type(order, json_type_object) && json_object_object_length(order) == 3 &&
            !strcmp(string_field(order, "source"), "github") &&
-           json_object_is_type(op_get(order, "upgradeId"), json_type_int) &&
-           op_integer(order, "upgradeId") > 0 && op_integer(order, "upgradeId") < (UINT64_C(1) << 53) &&
+           json_object_is_type(field(order, "upgradeId"), json_type_int) &&
+           integer_field(order, "upgradeId") > 0 && integer_field(order, "upgradeId") < (UINT64_C(1) << 53) &&
            fp_github_newer(string_field(order, "tag"), current);
 }
 
@@ -131,19 +143,19 @@ struct fp_github_job {
 
 static int metadata(fp_github_job *job, json_object *o) {
     if (!json_object_is_type(o,json_type_object)) return 0;
-    json_object *assets = op_get(o, "assets");
+    json_object *assets = field(o, "assets");
     if (strcmp(string_field(o, "tag_name"), job->tag) ||
-        !json_object_is_type(op_get(o, "draft"), json_type_boolean) ||
-        !json_object_is_type(op_get(o, "prerelease"), json_type_boolean) ||
-        json_object_get_boolean(op_get(o, "draft")) || json_object_get_boolean(op_get(o, "prerelease")) ||
+        !json_object_is_type(field(o, "draft"), json_type_boolean) ||
+        !json_object_is_type(field(o, "prerelease"), json_type_boolean) ||
+        json_object_get_boolean(field(o, "draft")) || json_object_get_boolean(field(o, "prerelease")) ||
         !json_object_is_type(assets, json_type_array)) return 0;
     for (size_t i = 0; i < json_object_array_length(assets); ++i) {
         json_object *a = json_object_array_get_idx(assets, i);
         if (!json_object_is_type(a, json_type_object) || strcmp(string_field(a,"name"),fp_release_asset())) continue;
         const char *digest = string_field(a,"digest");
-        uint64_t size = op_integer(a,"size");
+        uint64_t size = integer_field(a,"size");
         if (job->size || strcmp(string_field(a,"state"),"uploaded") ||
-            !json_object_is_type(op_get(a,"size"),json_type_int) || !size || size > FP_MAX_BINARY ||
+            !json_object_is_type(field(a,"size"),json_type_int) || !size || size > FP_MAX_BINARY ||
             strncmp(digest,"sha256:",7) || strlen(digest+7)!=64 || strspn(digest+7,"0123456789abcdef")!=64)
             return 0;
         memcpy(job->digest,digest+7,65);
@@ -244,7 +256,7 @@ static int verified(fp_github_job *job) {
 static const char *download(fp_github_job *job) {
     job->metadata=malloc(FP_MAX_JSON);
     if (!job->metadata || !fetch(job,FP_API,0)) return "metadata";
-    json_object *o=op_json(job->metadata,job->used);
+    json_object *o=fp_json_text(job->metadata,job->used,FP_MAX_JSON);
     int valid=o && metadata(job,o);
     if (!valid) {
         if (o && json_object_is_type(o, json_type_object) && strcmp(string_field(o, "tag_name"), job->tag))
@@ -479,7 +491,7 @@ fp_github_job *fp_github_start(json_object *order) {
     if (!job) return NULL;
     atomic_init(&job->done,0);
     atomic_init(&job->cancel,0);
-    job->id=op_integer(order,"upgradeId");
+    job->id=integer_field(order,"upgradeId");
     strcpy(job->tag,string_field(order,"tag"));
     int bundle=start_bundle(job);
     /* FastPeer installations require the signed package updater. A missing
@@ -536,4 +548,36 @@ void fp_github_cancel(fp_github_job **slot) {
     fp_update_discard(job->staged);
     free(job);
     *slot=NULL;
+}
+
+/* One client runs at a time, and it cancels the job when it stops. */
+static fp_github_job *current_job;
+static int update_enabled(void *user) {
+    (void)user;
+    return fp_github_enabled();
+}
+static int update_begin(const char *request, void *user) {
+    (void)user;
+    json_object *order = fp_json_text(request, strlen(request), FP_MAX_JSON);
+    current_job = order ? fp_github_start(order) : NULL;
+    json_object_put(order);
+    return current_job ? 0 : -1;
+}
+static int update_poll(const char **failure, void *user) {
+    (void)user;
+    uint64_t id;
+    int result = fp_github_finish(&current_job, &id, failure);
+    return !result ? FASTP2P_UPDATE_RUNNING :
+           result == FP_GITHUB_SUPERVISED ? FASTP2P_UPDATE_SUPERVISED : FASTP2P_UPDATE_RESTART;
+}
+static void update_cancel(void *user) {
+    (void)user;
+    fp_github_cancel(&current_job);
+}
+int fp_github_attach(fastp2p_client *client) {
+    const fastp2p_update_handler handler = {
+        .struct_size = sizeof(handler), .release_tag = fp_release_tag(), .asset = fp_release_asset(),
+        .enabled = update_enabled, .begin = update_begin, .poll = update_poll, .cancel = update_cancel,
+    };
+    return fastp2p_client_set_update_handler(client, &handler, NULL);
 }

@@ -1,4 +1,5 @@
 #include "fp_enroll.h"
+#include "fastp2p_service.h"
 #include "wire.h"
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -93,6 +94,18 @@ bool fp_enroll_sign(EVP_PKEY *key, const uint8_t *msg, size_t size, uint8_t sig[
               EVP_DigestSign(ctx, sig, &n, msg, size) == 1 && n == 64;
     EVP_MD_CTX_free(ctx);
     return ok;
+}
+
+int fastp2p_device_sign(const char *path, const void *message, size_t size, uint8_t public_key[32],
+                        uint8_t signature[64]) {
+    if (!path || !public_key || (size && (!message || !signature)))
+        return FASTP2P_EINVAL;
+    EVP_PKEY *key = fp_enroll_open(path);
+    size_t len = 32;
+    int ok = key && EVP_PKEY_get_raw_public_key(key, public_key, &len) == 1 && len == 32 &&
+             (!size || fp_enroll_sign(key, message, size, signature));
+    EVP_PKEY_free(key);
+    return ok ? FASTP2P_OK : FASTP2P_EIO;
 }
 
 bool fp_enroll_claim(EVP_PKEY *key, const uint8_t nonce[32], uint64_t node,

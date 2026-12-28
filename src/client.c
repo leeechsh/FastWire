@@ -3,10 +3,7 @@
 #include <TargetConditionals.h>
 #endif
 #include "fastp2p.h"
-#include "update.h"
-#ifdef FASTP2P_GITHUB_UPDATE
-#include "github_update.h"
-#endif
+#include "fastp2p_service.h"
 #include "wire.h"
 #include "quic.h"
 #include "session.h"
@@ -29,7 +26,6 @@
 #include "firewall.h"
 #include "tcp_nat.h"
 #include "config_internal.h"
-#include "config_sync.h"
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -1082,12 +1078,14 @@ struct fastp2p_client {
     int ws_connected;
     uint64_t ws_connected_at;
     uint64_t upgrade_stop_at;
-#ifdef FASTP2P_GITHUB_UPDATE
-    fp_github_job *github_job;
-    uint64_t github_next;
+    fastp2p_update_handler updater;
+    void *updater_user;
+    int updating;
+    uint64_t update_id;
+    uint64_t update_next;
+    int peer_presence, gateway_retry;
     uint64_t presence_tick;
     unsigned presence_cursor;
-#endif
     int gateway_tcp_probe_v2, gateway_tcp_probe_v3, gateway_tcp_probe_v4;
     size_t ws_remaining;
     op_buffer ws_rx, ws_tx;
@@ -1929,10 +1927,6 @@ static void emit(fastp2p_client *c, fastp2p_event_type type, uint64_t id, int co
         --c->in_callback;
     }
 }
-void fp_client_event(fastp2p_client *c, const char *message) {
-    if (c && message)
-        emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, message);
-}
 static void set_state(fastp2p_client *c, fastp2p_state s, const char *msg) {
     if (c->state != s) {
         c->state = s;
@@ -2708,12 +2702,18 @@ static int ws_frame(fastp2p_client *c, uint16_t main, uint16_t sub, const void *
         return -1;
     return 0;
 }
+static CURLcode tls_set_ca(CURL *curl, const char *file, const char *pem) {
+    if (pem) {
+        struct curl_blob certificate = {(void *)pem, strlen(pem), CURL_BLOB_COPY};
+        return curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &certificate);
+    }
+    return file && *file ? curl_easy_setopt(curl, CURLOPT_CAINFO, file) : CURLE_OK;
+}
 static int ws_json(fastp2p_client *c, uint16_t main, uint16_t sub, json_object *obj) {
     const char *s = obj ? json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN) : "null";
     return ws_frame(c, main, sub, s, strlen(s));
 }
-#ifdef FASTP2P_GITHUB_UPDATE
-static void github_report(fastp2p_client *c, uint64_t id, const char *state, const char *reason) {
+static void update_report(fastp2p_client *c, uint64_t id, const char *state, const char *reason) {
     json_object *result = json_object_new_object();
     op_ju(result, "upgradeId", id);
     op_js(result, "state", state);
@@ -2721,7 +2721,6 @@ static void github_report(fastp2p_client *c, uint64_t id, const char *state, con
     ws_json(c, 6, 10, result);
     json_object_put(result);
 }
-#endif
 
 static int push(fastp2p_client *c, const char *peer, uint16_t sub, json_object *obj) {
     op_buffer b = {0};
@@ -20338,7 +20337,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         json_object *ack=json_object_new_object();
         json_object_object_add(ack,"revision",json_object_new_uint64(revision));
         json_object_object_add(ack,"error",json_object_new_int(result<0));
-        json_object_object_add(ack,"state",json_object_new_string(fp_config_ack_state(result)));
+        json_object_object_add(ack,"state",json_object_new_string(result < 0 ? "failed" : result ? "saved" : "applied"));
         {
             const char *text = json_object_to_json_string_ext(ack, JSON_C_TO_STRING_PLAIN);
             char note[128];
@@ -20346,7 +20345,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                      (unsigned long long)revision,
                      (unsigned long long)(text ? strlen(text) : 0));
             ws_json(c,6,8,ack);json_object_put(ack);
-            fp_client_event(c, note);
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
         }
         if(result<0){
             char message[192];
@@ -20357,21 +20356,22 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         }
     } else if (main == 3 && sub == 18) {
         // Never accept the legacy gateway-provided executable URL and digest.
-#ifdef FASTP2P_GITHUB_UPDATE
         uint64_t id = op_integer(j, "upgradeId");
-        if (id && c->login_ok && c->report_ok && !c->stopping) {
+        if (id && c->updater.begin && c->login_ok && c->report_ok && !c->stopping) {
             const char *reason = NULL;
-            if (c->github_job || c->upgrade_stop_at || mono() < c->github_next) {
+            if (c->updating || c->upgrade_stop_at || mono() < c->update_next) {
                 reason = "busy";
-            } else if (!(c->github_job = fp_github_start(j))) {
+            } else if (c->updater.begin(json_object_to_json_string_ext(j, JSON_C_TO_STRING_PLAIN),
+                                        c->updater_user)) {
                 reason = "policy";
             } else {
-                c->github_next = mono() + 60 * NS;
+                c->updating = 1;
+                c->update_id = id;
+                c->update_next = mono() + 60 * NS;
                 emit(c, FASTP2P_EVENT_STATE, 0, 0, "checking GitHub release");
             }
-            github_report(c, id, reason ? "failed" : "downloading", reason);
+            update_report(c, id, reason ? "failed" : "downloading", reason);
         }
-#endif
     } else if (main == 3 && sub == 9) {
         c->relay_neg_cache_until = 0;
         c->relay_neg_cache_streak = 0;
@@ -29199,13 +29199,11 @@ static void report_client(fastp2p_client *c) {
     op_js(j, "appType", c->display_app[0] ? c->display_app : "FastPeer");
     op_js(j, "deviceName", c->display_device[0] ? c->display_device : c->hostname);
     op_js(j, "version", WIRE_VERSION);
-#ifdef FASTP2P_GITHUB_UPDATE
-    if (*fp_release_tag()) {
-        op_js(j, "releaseTag", fp_release_tag());
-        op_js(j, "updateAsset", fp_release_asset());
-        op_ju(j, "githubUpdate", fp_github_enabled());
+    if (c->updater.release_tag && *c->updater.release_tag) {
+        op_js(j, "releaseTag", c->updater.release_tag);
+        op_js(j, "updateAsset", c->updater.asset);
+        op_ju(j, "githubUpdate", c->updater.enabled(c->updater_user) != 0);
     }
-#endif
     op_js(j, "lanIP", lan_v4);
     attach_lan_ip_list(c, j);
     op_ju(j, "publicIPPort", c->public_port);
@@ -29533,7 +29531,7 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
                  (int)rv, os_error, now >= c->ws_connected_at ? (now - c->ws_connected_at) / MS : 0,
                  now >= c->last_rx ? (now - c->last_rx) / MS : 0,
                  op_buffer_size(&c->ws_tx), c->gateway_retry_ms);
-        fp_client_event(c, note);
+        emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
 #ifdef _WIN32
         if (c->ws_tcp_at && now >= c->ws_tcp_at) {
             snprintf(note, sizeof(note),
@@ -29541,7 +29539,7 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
                      " retrans_bytes=%u timeouts=%u",
                      (now - c->ws_tcp_at) / MS, c->ws_tcp.rtt_us, c->ws_tcp.in_flight,
                      c->ws_tcp.send_window, c->ws_tcp.retransmitted, c->ws_tcp.timeouts);
-            fp_client_event(c, note);
+            emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
         }
 #endif
     }
@@ -29558,13 +29556,13 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
     close_gateway(c);
     /* Refused, not unreachable: this device was signed out, or its account is off. */
     if (c->account && (http == 401 || http == 403))
-        fp_client_drop_peer(c, NULL);
+        fastp2p_client_drop_peer(c, NULL);
 }
 void fp_client_set_account(fastp2p_client *c, int enabled) {
     if (c)
         c->account = enabled != 0;
 }
-void fp_client_drop_peer(fastp2p_client *c, const char *node) {
+void fastp2p_client_drop_peer(fastp2p_client *c, const char *node) {
     if (!c)
         return;
     for (int i = 0; i < NT; ++i)
@@ -29732,7 +29730,7 @@ static void connect_gateway(fastp2p_client *c) {
         gateway_failed(c);
         return;
     }
-    if (fp_tls_set_ca(c->ws, c->ca, c->ca_pem) != CURLE_OK) {
+    if (tls_set_ca(c->ws, c->ca, c->ca_pem) != CURLE_OK) {
         gateway_failed(c);
         return;
     }
@@ -32148,8 +32146,8 @@ int fastp2p_client_set_config_handler(fastp2p_client *c,fastp2p_config_handler h
 static fastp2p_config_binder config_binder;
 static void *config_binder_user;
 static int rules_prepare_sections_ex(fastp2p_client *c, const char *json, int has_apps,
-                                     int has_socks5, int ignore_sdwan_slots, fp_rule_update **out);
-static unsigned rule_update_slot_count(const fp_rule_update *update);
+                                     int has_socks5, int ignore_sdwan_slots, fastp2p_rule_update **out);
+static unsigned rule_update_slot_count(const fastp2p_rule_update *update);
 static int client_config_apply(const char *fields, uint64_t revision, void *user) {
     fastp2p_client *c = user;
     json_object *patch = json_tokener_parse(fields);
@@ -32166,7 +32164,7 @@ static int client_config_apply(const char *fields, uint64_t revision, void *user
     }
     int result = FASTP2P_OK;
     unsigned udp = 0, tcp = 0;
-    fp_rule_update *rules = NULL;
+    fastp2p_rule_update *rules = NULL;
     json_object *sdwan = NULL;
     int has_sdwan = json_object_object_get_ex(patch, "sdwan", &sdwan);
     int sdwan_disabling = has_sdwan && (!sdwan || json_object_is_type(sdwan, json_type_null));
@@ -32343,7 +32341,7 @@ static int client_config_apply(const char *fields, uint64_t revision, void *user
         }
     }
     if (!result && rules) {
-        fp_client_rules_commit(rules);
+        fastp2p_client_rules_commit(rules);
         rules = NULL;
     }
     if (!result && has_sdwan && !sdwan_done) {
@@ -32362,7 +32360,7 @@ static int client_config_apply(const char *fields, uint64_t revision, void *user
     }
     if (result) {
         if (rules)
-            fp_client_rules_abort(rules);
+            fastp2p_client_rules_abort(rules);
         emit(c, FASTP2P_EVENT_ERROR, revision, result, "config: push rejected by the running client");
     } else {
         snprintf(note, sizeof(note), "config: applied revision=%llu bytes=%llu hot=1 udp=%u tcp=%u",
@@ -32545,7 +32543,7 @@ void fp_client_set_rule_prefer_ipv4(fastp2p_client *c, uint64_t id, int prefer_i
         }
 }
 
-struct fp_rule_update {
+struct fastp2p_rule_update {
     fastp2p_client *client, *candidate;
     int slot[NA];
     unsigned char reserved[NA], unchanged[NA], borrow[NA], deferred[NA], preserved[NA];
@@ -32553,7 +32551,7 @@ struct fp_rule_update {
     int vacated_count;
 };
 
-static unsigned rule_update_slot_count(const fp_rule_update *update) {
+static unsigned rule_update_slot_count(const fastp2p_rule_update *update) {
     unsigned count = 0;
     for (int i = 0; i < NA; ++i) {
         if (update->preserved[i])
@@ -32585,7 +32583,7 @@ static void adopt_local_udp_overlays(fastp2p_client *c, int index) {
             c->overlays[i].fd = c->apps[index].fd;
 }
 
-static void vacate_listener(fp_rule_update *update, int index) {
+static void vacate_listener(fastp2p_rule_update *update, int index) {
     app *a = &update->client->apps[index];
     if (a->fd < 0)
         return;
@@ -32594,7 +32592,7 @@ static void vacate_listener(fp_rule_update *update, int index) {
     update->vacated[update->vacated_count++] = index;
 }
 
-static void release_update(fp_rule_update *update, int restore) {
+static void release_update(fastp2p_rule_update *update, int restore) {
     if (!update)
         return;
     fastp2p_client *c = update->client;
@@ -32635,10 +32633,10 @@ static int same_profile_rule(const app *a, const app *b) {
            !strcmp(a->socks_user, b->socks_user) && !strcmp(a->socks_password, b->socks_password);
 }
 
-void fp_client_rules_abort(fp_rule_update *update) { release_update(update, 1); }
+void fastp2p_client_rules_abort(fastp2p_rule_update *update) { release_update(update, 1); }
 
 static int rules_prepare_sections_ex(fastp2p_client *c, const char *json, int has_apps,
-                                     int has_socks5, int ignore_sdwan_slots, fp_rule_update **out) {
+                                     int has_socks5, int ignore_sdwan_slots, fastp2p_rule_update **out) {
     if (!out)
         return FASTP2P_EINVAL;
     *out = NULL;
@@ -32646,7 +32644,7 @@ static int rules_prepare_sections_ex(fastp2p_client *c, const char *json, int ha
         return FASTP2P_EINVAL;
     if (!c->running || c->stopping || c->validate_only)
         return FASTP2P_ESTATE;
-    fp_rule_update *update = calloc(1, sizeof(*update));
+    fastp2p_rule_update *update = calloc(1, sizeof(*update));
     if (!update)
         return FASTP2P_ENOMEM;
     update->client = c;
@@ -32767,15 +32765,15 @@ static int rules_prepare_sections_ex(fastp2p_client *c, const char *json, int ha
     return FASTP2P_OK;
 
 fail:
-    fp_client_rules_abort(update);
+    fastp2p_client_rules_abort(update);
     return rv;
 }
 
-int fp_client_rules_prepare(fastp2p_client *c, const char *json, fp_rule_update **out) {
+int fastp2p_client_rules_prepare(fastp2p_client *c, const char *json, fastp2p_rule_update **out) {
     return rules_prepare_sections_ex(c, json, 1, 1, 0, out);
 }
 
-void fp_client_rules_commit(fp_rule_update *update) {
+void fastp2p_client_rules_commit(fastp2p_rule_update *update) {
     if (!update)
         return;
     fastp2p_client *c = update->client;
@@ -33632,6 +33630,48 @@ void fp_client_sdwan_disable(fastp2p_client *c) {
     (void)c;
 #endif
 }
+
+/* Values arrive as JSON text so that no JSON library is part of the interface. */
+static int public_json(const char *text, json_object **out) {
+    *out = NULL;
+    if (!text)
+        return FASTP2P_OK;
+    enum json_tokener_error error = json_tokener_success;
+    *out = json_tokener_parse_verbose(text, &error);
+    return error == json_tokener_success ? FASTP2P_OK : FASTP2P_EINVAL;
+}
+int fastp2p_client_set_network_option(fastp2p_client *c, const char *name, const char *text) {
+    json_object *value;
+    if (!c || !name || public_json(text, &value))
+        return FASTP2P_EINVAL;
+    int rv = FASTP2P_OK;
+    if (!strcmp(name, "UDPSTUNServers"))
+        rv = fp_client_stun_config(c, value);
+    else if (!strcmp(name, "TCPSTUNServers"))
+        rv = fp_client_tcp_nat_reconfigure(c, value);
+    else if (!strcmp(name, "TCPNatProbe"))
+        rv = fp_client_tcp_level_config(c, value);
+    else if (!strcmp(name, "AutoPortMapping"))
+        fp_client_set_auto_port_mapping(c, json_object_get_boolean(value));
+    else
+        rv = FASTP2P_EINVAL;
+    json_object_put(value);
+    return rv;
+}
+int fastp2p_client_set_mesh(fastp2p_client *c, const char *text) {
+    json_object *section;
+    if (!c || public_json(text, &section))
+        return FASTP2P_EINVAL;
+    if (!section) {
+        fp_client_sdwan_disable(c);
+        return FASTP2P_OK;
+    }
+    int rv = json_object_is_type(section, json_type_object)
+                 ? fp_client_sdwan_reconfigure(c, section, NULL, 0) : FASTP2P_EINVAL;
+    json_object_put(section);
+    return rv;
+}
+const char *fastp2p_mesh_check(void) { return fp_sdwan_check(); }
 
 /* Read only the live snapshot. A reconnect may replace every peer slot.
  * Host routes are configured before each peer's optional shared subnets. */
@@ -34636,7 +34676,6 @@ static void tun_read_failed(fastp2p_client *c, int error) {
     c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
 }
 
-#ifdef FASTP2P_GITHUB_UPDATE
 /* Ordinary /32 peers have no periodic LAN lookup. Reuse the gateway's
  * existing lookup only for missing paths, independent of UI polling. */
 static void tick_peer_presence(fastp2p_client *c, uint64_t now) {
@@ -34664,7 +34703,6 @@ static void tick_peer_presence(fastp2p_client *c, uint64_t now) {
         --budget;
     }
 }
-#endif
 
 static void tick_sdwan(fastp2p_client *c) {
     if (!network_ready(c))
@@ -34675,9 +34713,8 @@ static void tick_sdwan(fastp2p_client *c) {
         tick_system_tun(c, now);
     if (!ip_ready(c))
         return;
-#ifdef FASTP2P_GITHUB_UPDATE
-    tick_peer_presence(c, now);
-#endif
+    if (c->peer_presence)
+        tick_peer_presence(c, now);
     if (state->backlog.count)
         mesh_flush(c, now);
     for (int i = 0; i < 128; ++i) {
@@ -34699,7 +34736,7 @@ static void tick_sdwan(fastp2p_client *c) {
     c->sdwan_more = 1;
 }
 
-int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
+static int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     if (!c || c->in_callback || c->running || c->multi)
         return FASTP2P_ESTATE;
     c->stopping = 0;
@@ -35020,7 +35057,7 @@ int fastp2p_client_start(fastp2p_client *c) {
         c->mobile.paused = true;
         return FASTP2P_OK;
     }
-    return fp_client_start(c, c->mobile.generation != 0);
+    return fp_client_start(c, c->gateway_retry || c->mobile.generation != 0);
 }
 /* Bound repeated immediate poll returns only during setup and without
  * payload progress. Nonblocking SDK calls and paced batches never sleep. */
@@ -35076,6 +35113,21 @@ static unsigned mobile_wait(fastp2p_client *c, uint64_t now, uint64_t packets_be
     return remaining < cap ? (unsigned)remaining : cap;
 }
 
+static void tick_update(fastp2p_client *c) {
+    const char *failure = NULL;
+    int finished = c->updating && !c->stopping ? c->updater.poll(&failure, c->updater_user) : 0;
+    if (finished) {
+        c->updating = 0;
+        if (c->login_ok) update_report(c, c->update_id, failure ? "failed" : "installing", failure);
+        if (failure) {
+            emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "GitHub update failed");
+        } else {
+            emit(c, FASTP2P_EVENT_STATE, 0, 0, "installing verified GitHub release");
+            if (finished != FASTP2P_UPDATE_SUPERVISED) c->upgrade_stop_at = mono() + 500 * MS;
+        }
+    }
+}
+
 int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
 #ifndef _WIN32
     if (c && c->mobile.paused && !c->stepping && !c->in_callback) {
@@ -35093,20 +35145,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     const unsigned may_block = wait_ms;
     const uint64_t packets_before = c->sdwan ? c->sdwan->tx_packets + c->sdwan->rx_packets : 0;
     ++c->steps;
-#ifdef FASTP2P_GITHUB_UPDATE
-    uint64_t upgrade_id;
-    const char *failure;
-    int finished = c->stopping ? 0 : fp_github_finish(&c->github_job, &upgrade_id, &failure);
-    if (finished) {
-        if (c->login_ok) github_report(c, upgrade_id, failure ? "failed" : "installing", failure);
-        if (failure) {
-            emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "GitHub update failed");
-        } else {
-            emit(c, FASTP2P_EVENT_STATE, 0, 0, "installing verified GitHub release");
-            if (finished != FP_GITHUB_SUPERVISED) c->upgrade_stop_at = mono() + 500 * MS;
-        }
-    }
-#endif
+    tick_update(c);
     if (c->upgrade_stop_at &&
         (!op_buffer_size(&c->ws_tx) || mono() >= c->upgrade_stop_at)) {
         c->upgrade_stop_at = 0;
@@ -35679,9 +35718,9 @@ static int stop_transport(fastp2p_client *c, bool switching) {
     /* Wakes every waiting call, and stops application wakeups before the
      * multi handle they use goes away. */
     fp_hub_online(c->hub, false);
-#ifdef FASTP2P_GITHUB_UPDATE
-    fp_github_cancel(&c->github_job);
-#endif
+    if (c->updating)
+        c->updater.cancel(c->updater_user);
+    c->updating = 0;
 #ifdef _WIN32
     sdwan_win_job_cancel(c);
 #endif
@@ -35825,6 +35864,29 @@ int fastp2p_client_set_embedded(fastp2p_client *c, unsigned flags) {
     relay_roles(c);
     return FASTP2P_OK;
 }
+int fastp2p_client_set_gateway_retry(fastp2p_client *c, int enabled) {
+    if (!c || c->running)
+        return c ? FASTP2P_ESTATE : FASTP2P_EINVAL;
+    c->gateway_retry = enabled != 0;
+    return FASTP2P_OK;
+}
+int fastp2p_client_set_peer_presence(fastp2p_client *c, int enabled) {
+    if (!c || c->running)
+        return c ? FASTP2P_ESTATE : FASTP2P_EINVAL;
+    c->peer_presence = enabled != 0;
+    return FASTP2P_OK;
+}
+int fastp2p_client_set_update_handler(fastp2p_client *c, const fastp2p_update_handler *handler,
+                                      void *user) {
+    if (!c || (handler && (handler->struct_size < sizeof(*handler) || !handler->enabled ||
+                           !handler->begin || !handler->poll || !handler->cancel)))
+        return FASTP2P_EINVAL;
+    if (c->running || c->in_callback)
+        return FASTP2P_ESTATE;
+    c->updater = handler ? *handler : (fastp2p_update_handler){0};
+    c->updater_user = user;
+    return FASTP2P_OK;
+}
 int fastp2p_client_run(fastp2p_client *c) {
     int rc = c && c->running ? FASTP2P_OK : FASTP2P_ESTATE;
     while (!rc && c->running)
@@ -35847,14 +35909,12 @@ const char *fastp2p_client_last_error(const fastp2p_client *c) {
     return c ? c->error : "invalid client";
 }
 
-#ifdef FASTP2P_GITHUB_UPDATE
-/* Only probe existing direct tunnels. A relay answers heartbeats itself. */
 /* Local owner only. A drain is scoped to one logical leg and has no
  * persistent effect. No carrier, route, site or policy is modified. */
-const char *fp_ui_node_maintenance(fastp2p_client *c, const char *peer, const char *action) {
+int fastp2p_client_relay_maintenance(fastp2p_client *c, const char *peer, const char *action) {
     uint64_t now = mono();
     if (!c || !c->login_ok || c->relay_gap_until || !peer || !*peer || !action)
-        return "节点未就绪";
+        return FASTP2P_ESTATE;
     for (int i = 0; i < NT; ++i) {
         tunnel *t = &c->tunnels[i];
         if (!t->node_grant || strcmp(peer, t->relay_peer) || !tunnel_ready(t) ||
@@ -35864,19 +35924,19 @@ const char *fp_ui_node_maintenance(fastp2p_client *c, const char *peer, const ch
             /* Like renew, but hold this standby pair off MUX for one
              * bounded maintenance interval. Never displace an active leg. */
             if (!t->mux.carrier || c->dedicated_until > now || t->site_active_until > now)
-                return "节点中继忙或已有维护任务";
+                return FASTP2P_ELIMIT;
             c->dedicated_grant = t->node_grant;
             c->dedicated_until = now + 12 * NS;
             node_event(c, t, 0, FP_NR_CLOSE, "local_dedicated");
             close_tunnel(c, i, NULL);
             c->node_next = 0;
-            return NULL;
+            return FASTP2P_OK;
         }
         if (!strcmp(action, "renew")) {
             node_event(c, t, 0, FP_NR_CLOSE, "local_renew");
             close_tunnel(c, i, NULL);
             c->node_next = 0;
-            return NULL;
+            return FASTP2P_OK;
         }
         if (t->mux.carrier && (!strcmp(action, "drain5") || !strcmp(action, "drain12"))) {
             t->mux.pause = now + (!strcmp(action, "drain5") ? 5 : 12) * NS;
@@ -35884,20 +35944,19 @@ const char *fp_ui_node_maintenance(fastp2p_client *c, const char *peer, const ch
             memset(t->site_checks, 0, sizeof(t->site_checks));
             t->quality = (struct probe_quality){0};
             node_event(c, t, 0, FP_NR_RETRY, "local_drain");
-            return NULL;
+            return FASTP2P_OK;
         }
     }
-    return "无可用的目标节点中继通道";
+    return FASTP2P_EIO;
 }
 
-#endif
-
-const char *fp_ui_ping(fastp2p_client *c, const char *peer) {
+/* Only probe existing direct tunnels. A relay answers heartbeats itself. */
+int fastp2p_client_ping(fastp2p_client *c, const char *peer) {
     uint64_t now = mono();
     int found = 0, failed = 0;
     for (int i = 0; c && i < NT; ++i) {
         tunnel *t = &c->tunnels[i];
-        if (!tunnel_ready(t) || t->relay_wait || (*peer && strcmp(t->peer, peer)))
+        if (!tunnel_ready(t) || t->relay_wait || (peer && *peer && strcmp(t->peer, peer)))
             continue;
         found = 1;
         expire_ping(t, now);
@@ -35911,8 +35970,8 @@ const char *fp_ui_ping(fastp2p_client *c, const char *peer) {
             t->ping_manual = t->ping_sent;
     }
     if (!found)
-        return "没有可测试的直连隧道";
-    return failed ? "部分延迟测试发送失败" : NULL;
+        return FASTP2P_ESTATE;
+    return failed ? FASTP2P_EIO : FASTP2P_OK;
 }
 
 /* Snapshot the local view only. A gateway login never proves a peer is ready. */
@@ -36092,8 +36151,7 @@ static void write_traffic(const fp_route_stats *s, fp_route_kind next, const cha
         json_object_object_add(o, "returnMs", json_object_new_uint64(s->return_ns / MS));
 }
 
-#ifdef FASTP2P_GITHUB_UPDATE
-void fp_ui_node_trace(const fastp2p_client *c, json_object *reply) {
+static void report_relay_events(const fastp2p_client *c, json_object *reply) {
     const fp_node_trace *h = &c->node_trace;
     json_object *rows = json_object_new_array();
     json_object_object_add(reply, "events", rows);
@@ -36116,20 +36174,18 @@ void fp_ui_node_trace(const fastp2p_client *c, json_object *reply) {
     }
 }
 
-#endif
-
-int fp_ui_forward_available(const char *bind_ip, int udp, uint16_t port) {
-    app probe = {.udp = udp, .port = port, .fd = -1};
-    if (copy_string(probe.bind_ip, sizeof(probe.bind_ip), bind_ip) || stage_listener(&probe))
+int fastp2p_port_available(const char *bind_ip, int udp, uint16_t port) {
+    app probe = {.udp = udp != 0, .port = port, .fd = -1};
+    if (copy_string(probe.bind_ip, sizeof(probe.bind_ip), bind_ip ? bind_ip : "") || stage_listener(&probe))
         return 0;
     op_close(probe.fd);
     return 1;
 }
 
-const char *fp_ui_forward_state(const fastp2p_client *c, int udp, int port) {
+const char *fastp2p_client_forward_state(const fastp2p_client *c, int udp, uint16_t port) {
     for (int i = 0; c && i < NA; ++i) {
         const app *a = &c->apps[i];
-        if (!a->used || !a->profile_rule || a->socks || a->udp != udp || a->port != port || a->fd < 0)
+        if (!a->used || !a->profile_rule || a->socks || a->udp != !!udp || a->port != port || a->fd < 0)
             continue;
         const tunnel *link = a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
         if (a->synced && link && tunnel_ready(link))
@@ -36139,7 +36195,7 @@ const char *fp_ui_forward_state(const fastp2p_client *c, int udp, int port) {
     return "stopped";
 }
 
-void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
+static void report_network(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     uint64_t now = mono();
     if (c && c->node_serve)
@@ -36234,7 +36290,7 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
 
 /* Only the operator view includes site endpoints. Resolve each active or
  * standby path from this peer's selection, never the first catalog entry. */
-void fp_ui_add_site_details(const fastp2p_client *c, json_object *status) {
+static void report_sites(const fastp2p_client *c, json_object *status) {
     if (!c || !c->sdwan || !c->site_mesh)
         return;
     uint64_t now = mono();
@@ -36263,12 +36319,29 @@ void fp_ui_add_site_details(const fastp2p_client *c, json_object *status) {
         }
     }
 }
+char *fastp2p_client_report(const fastp2p_client *c, unsigned parts) {
+    json_object *root = json_object_new_object();
+    if (!root)
+        return NULL;
+    if (parts & (FASTP2P_REPORT_NETWORK | FASTP2P_REPORT_SITES))
+        report_network(c, root);
+    if (parts & FASTP2P_REPORT_SITES)
+        report_sites(c, root);
+    if (c && (parts & FASTP2P_REPORT_RELAY_EVENTS))
+        report_relay_events(c, root);
+    const char *text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+    char *out = text ? strdup(text) : NULL;
+    json_object_put(root);
+    return out;
+}
+void fastp2p_free(void *p) { free(p); }
+
 int fastp2p_client_probe_peer(fastp2p_client *c, const char *name) {
     if (!c || !name || !*name)
         return FASTP2P_EINVAL;
     if (!c->running || !c->login_ok || c->stepping || c->in_callback)
         return FASTP2P_ESTATE;
-    return fp_ui_ping(c, name) ? FASTP2P_EIO : FASTP2P_OK;
+    return fastp2p_client_ping(c, name) ? FASTP2P_EIO : FASTP2P_OK;
 }
 
 int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size_t *needed) {
@@ -36298,7 +36371,7 @@ int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size
     op_ju(root, "clientBytes", sizeof(*c));
     op_js(root, "relayEnrollment", c->enroll_error ? "error" :
           c->auto_site && !c->refresh_ticket ? "ticket" : c->enroll_next ? "pending" : "unknown");
-    fp_ui_add_network_status(c, root);
+    report_network(c, root);
     if (!c->sdwan) {
         op_ju(root, "networkReady", 0);
         op_ju(root, "ipReady", 0);

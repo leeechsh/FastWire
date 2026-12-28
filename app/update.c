@@ -5,7 +5,6 @@
 #include <string.h>
 #include <limits.h>
 #include <sys/stat.h>
-#include <curl/curl.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -69,16 +68,6 @@ static int update_remove_file(const char *path) {
     return remove(path);
 #endif
 }
-static char update_stage_dir[1024];
-void fp_update_set_dir(const char *dir) {
-    if (!dir) {
-        update_stage_dir[0] = 0;
-        return;
-    }
-    int n = snprintf(update_stage_dir, sizeof(update_stage_dir), "%s", dir);
-    if (n < 0 || (size_t)n >= sizeof(update_stage_dir))
-        update_stage_dir[0] = 0;
-}
 void fp_update_discard(const char *path) {
     if (!path || !*path)
         return;
@@ -108,13 +97,6 @@ static void update_error(char *error, size_t length, const char *action, int cod
         snprintf(error, length, "%s: %s", action, strerror(code));
 }
 #endif
-CURLcode fp_tls_set_ca(CURL *curl, const char *file, const char *pem) {
-    if (pem) {
-        struct curl_blob certificate = {(void *)pem, strlen(pem), CURL_BLOB_COPY};
-        return curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &certificate);
-    }
-    return file && *file ? curl_easy_setopt(curl, CURLOPT_CAINFO, file) : CURLE_OK;
-}
 
 static int matches_tag(char *output, const char *tag) {
     output[strcspn(output, "\r\n")] = 0;
@@ -396,12 +378,6 @@ int fp_update_own_path(char *out, size_t length) {
 #endif
 }
 int fp_update_stage_path(char *out, size_t length) {
-#ifdef __ANDROID__
-    if (!*update_stage_dir)
-        return -1;
-    int n = snprintf(out, length, "%s/fastp2p-update.apk", update_stage_dir);
-    return n >= 0 && (size_t)n < length ? 0 : -1;
-#else
     char directory[128];
     snprintf(directory, sizeof(directory), FP_UPDATE_TEMP_PREFIX "%ld-XXXXXX", (long)getpid());
     if (!mkdtemp(directory))
@@ -412,7 +388,6 @@ int fp_update_stage_path(char *out, size_t length) {
     rmdir(directory);
     errno = ENAMETOOLONG;
     return -1;
-#endif
 }
 int fp_update_swap(const char *staged, const char *target, const char *service) {
     (void)service;

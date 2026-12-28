@@ -43,7 +43,7 @@ static void cleanup_lab(void) {
  * on either endpoint (host), or only on the listener (mixed). */
 static int tun = -1;
 static int udp_app = -1;
-static fp_access *udp_access;
+static fastp2p_access *udp_access;
 typedef struct {
     uint8_t data[32][FP_SDWAN_MTU];
     unsigned size[32], head, count;
@@ -86,7 +86,7 @@ static void finish_udp_app(void) {
     udp_app = -1;
     /* Remaining path tests use raw synthetic packets. */
     lab->ip_port = (fp_ip_port){host_read, host_write, lab};
-    fp_access_close(udp_access);
+    fastp2p_access_close(udp_access);
     udp_access = NULL;
 }
 static void close_ip(void) {
@@ -256,7 +256,7 @@ static void check_provider(void) {
     r->ta = 0;
     r->tb = -1;
     json_object *status = json_object_new_object();
-    fp_ui_add_network_status(c, status);
+    report_network(c, status);
     json_object *info = json_object_object_get(status, "nodeProvider");
     REQUIRE(info && op_integer(info, "waiting") == 1 && !op_integer(info, "paired"));
     json_object_put(status);
@@ -277,7 +277,7 @@ static void check_provider(void) {
     c->tunnels[1].node_pair = 99;
     tunnel_message(c, 1, TUN_SDWAN_IPV4, data, sizeof(data));
     status = json_object_new_object();
-    fp_ui_add_network_status(c, status);
+    report_network(c, status);
     info = json_object_object_get(status, "nodeProvider");
     REQUIRE(info && !op_integer(info, "waiting") && op_integer(info, "paired") == 1);
     REQUIRE(op_integer(info, "packets") == 2 && op_integer(info, "probes") == 2);
@@ -299,7 +299,7 @@ static void check_provider(void) {
 static void check_traffic(const char *preferred, const char *last, uint64_t switches,
                           const char *node) {
     json_object *status = json_object_new_object();
-    fp_ui_add_network_status(lab, status);
+    report_network(lab, status);
     json_object *p = json_object_array_get_idx(json_object_object_get(status, "peers"), 0);
     json_object *info = json_object_object_get(p, "traffic");
     REQUIRE(info && !strcmp(op_string(info, "preferred"), preferred));
@@ -422,10 +422,10 @@ static void check_egress(tunnel *d, tunnel *r) {
 /* A real loopback TCP connection with a synthetic remote TCP endpoint.
  * Inspect every egress before sending through the usual encryption queues.
  * No data-plane permission or system interface is used by this fixture. */
-static fp_segment app_egress(fp_access *port, fp_route_kind kind) {
+static fp_segment app_egress(fastp2p_access *port, fp_route_kind kind) {
     uint8_t packet[FP_SDWAN_MTU];
     for (int i = 0; i < 300; ++i) {
-        fp_access_pump(port);
+        fastp2p_access_pump(port);
         int n = fp_ip_read(&lab->ip_port, &mesh, packet);
         if (!n) {
             op_sleep_ms(1);
@@ -446,16 +446,16 @@ static fp_segment app_egress(fp_access *port, fp_route_kind kind) {
 
 /* Start like the managed daemon: one SOCKS listener, then a live rule.
  * Reserve an ephemeral loopback port and retry if another test grabs it. */
-static uint16_t add_mesh_forward(fp_access *a, fp_access_kind kind, uint16_t target) {
-    fp_access_rule rule = {.kind = kind, .target = target};
+static uint16_t add_mesh_forward(fastp2p_access *a, fastp2p_access_kind kind, uint16_t target) {
+    fastp2p_access_rule rule = {.kind = kind, .target = target};
     strcpy(rule.host, mesh.peers[0].node);
     for (int i = 0; i < 8; ++i) {
-        op_socket fd = fp_access_listener(kind == FP_ACCESS_UDP, 0);
+        op_socket fd = fp_access_listener(kind == FASTP2P_ACCESS_UDP, 0);
         REQUIRE(fd >= 0);
         rule.port = socket_port(fd);
         op_close(fd);
-        if (!fp_access_change_forward(a, NULL, &rule, NULL, NULL)) {
-            REQUIRE(fp_access_listening(a, &rule));
+        if (!fastp2p_access_change_forward(a, NULL, &rule, NULL, NULL)) {
+            REQUIRE(fastp2p_access_listening(a, &rule));
             return rule.port;
         }
     }
@@ -469,14 +469,14 @@ static void check_app_paths(tunnel *d, tunnel *r) {
     const fp_ip_port saved = lab->ip_port;
     uint64_t direct_until = d->site_verified_until, node_until = r->site_verified_until;
     bool app_only = lab->app_only;
-    fp_access_config cfg = {.count = 1};
-    cfg.rules[0].kind = FP_ACCESS_SOCKS;
+    fastp2p_access_config cfg = {.count = 1};
+    cfg.rules[0].kind = FASTP2P_ACCESS_SOCKS;
     lab->running = 0;
-    fp_access *port = fp_access_open(lab, &cfg);
+    fastp2p_access *port = fastp2p_access_open(lab, &cfg);
     lab->running = 1;
     REQUIRE(port);
     op_addr addr;
-    REQUIRE(!op_addr_from_text(&addr, "127.0.0.1", add_mesh_forward(port, FP_ACCESS_TCP, 8080)));
+    REQUIRE(!op_addr_from_text(&addr, "127.0.0.1", add_mesh_forward(port, FASTP2P_ACCESS_TCP, 8080)));
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     REQUIRE(fd >= 0 && !connect(fd, &addr.u.sa, addr.len));
     uint8_t pkt[FP_SDWAN_MTU];
@@ -510,7 +510,7 @@ static void check_app_paths(tunnel *d, tunnel *r) {
         else
             mesh_deliver(lab, paths[j], op_node_id(mesh.peers[0].node), pkt, (size_t)n);
         ++peer.seq;
-        fp_access_pump(port);
+        fastp2p_access_pump(port);
         uint8_t got;
         op_pollfd wait = {.fd = fd, .events = POLLIN};
         REQUIRE(op_poll(&wait, 1, 250) == 1 && recv(fd, &got, 1, 0) == 1 && got == b);
@@ -519,7 +519,7 @@ static void check_app_paths(tunnel *d, tunnel *r) {
     close(fd);
     lab->ip_port = saved;
     lab->app_only = app_only;
-    fp_access_close(port);
+    fastp2p_access_close(port);
     d->site_verified_until = direct_until;
     r->site_verified_until = node_until;
     fprintf(stderr, "app-access TCP direct/node/site/direct OK\n");
@@ -811,7 +811,7 @@ static void check_revocation(const char *url) {
 static void step(void) {
     service_gateway(lab);
 #ifndef _WIN32
-    fp_access_pump(udp_access);
+    fastp2p_access_pump(udp_access);
 #endif
     tick_sdwan(lab);
     report_sdwan(lab, mono());
@@ -850,12 +850,12 @@ int main(int argc,char **argv) {
 #ifndef _WIN32
     const char *io = getenv("FASTPEER_TEST_IP_IO");
     if (io && !strcmp(io, "app") && sender) {
-        fp_access_config local = {.count = 1};
-        local.rules[0].kind = FP_ACCESS_SOCKS;
-        udp_access = fp_access_open(lab, &local);
+        fastp2p_access_config local = {.count = 1};
+        local.rules[0].kind = FASTP2P_ACCESS_SOCKS;
+        udp_access = fastp2p_access_open(lab, &local);
         REQUIRE(udp_access);
         op_addr endpoint;
-        REQUIRE(!op_addr_from_text(&endpoint, "127.0.0.1", add_mesh_forward(udp_access, FP_ACCESS_UDP, 0xab11)));
+        REQUIRE(!op_addr_from_text(&endpoint, "127.0.0.1", add_mesh_forward(udp_access, FASTP2P_ACCESS_UDP, 0xab11)));
         udp_app = socket(AF_INET, SOCK_DGRAM, 0);
         REQUIRE(udp_app >= 0 && !connect(udp_app, &endpoint.u.sa, endpoint.len));
     }

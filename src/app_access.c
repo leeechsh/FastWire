@@ -52,14 +52,14 @@ typedef struct {
     uint8_t data[FP_SDWAN_MTU];
 } echo_reply;
 
-struct fp_access {
+struct fastp2p_access {
     echo_reply replies[ECHO_SLOTS];
     unsigned head, queued;
     uint64_t echo_reset;
     unsigned echo_budget;
     fastp2p_client *client;
-    fp_access_config config;
-    op_socket sockets[FP_ACCESS_LISTENERS];
+    fastp2p_access_config config;
+    op_socket sockets[FASTP2P_ACCESS_LISTENERS];
     flow flows[FP_ACCESS_FLOWS];
     unsigned cursor;
     uint16_t port;
@@ -77,24 +77,24 @@ static int port_number(const char *p, uint16_t *port) {
     return v ? 0 : -1;
 }
 
-static bool inbound_port(const fp_access_config *cfg, bool udp, uint16_t port) {
+static bool inbound_port(const fastp2p_access_config *cfg, bool udp, uint16_t port) {
     for (unsigned i = 0; i < cfg->inbound_count; ++i)
         if (cfg->inbound[i].udp == udp && cfg->inbound[i].port == port)
             return true;
     return false;
 }
 
-int fp_access_allow(fp_access_config *cfg, bool udp, const char *spec) {
+int fastp2p_access_allow(fastp2p_access_config *cfg, bool udp, const char *spec) {
     const char *sep = spec ? strchr(spec, ':') : NULL;
     uint16_t port;
     if (!cfg || !sep || sep - spec < 8 || sep - spec > 31 ||
-        cfg->inbound_count >= FP_ACCESS_LISTENERS || port_number(sep + 1, &port))
+        cfg->inbound_count >= FASTP2P_ACCESS_LISTENERS || port_number(sep + 1, &port))
         return -1;
     size_t n = (size_t)(sep - spec);
     if (strspn(spec, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != n)
         return -1;
     for (unsigned i = 0; i < cfg->count; ++i)
-        if ((cfg->rules[i].kind == FP_ACCESS_UDP) == udp && cfg->rules[i].port == port)
+        if ((cfg->rules[i].kind == FASTP2P_ACCESS_UDP) == udp && cfg->rules[i].port == port)
             return -1;
     for (unsigned i = 0; i < cfg->inbound_count; ++i)
         if (cfg->inbound[i].udp == udp && cfg->inbound[i].port == port && strlen(cfg->inbound[i].peer) == n &&
@@ -108,13 +108,13 @@ int fp_access_allow(fp_access_config *cfg, bool udp, const char *spec) {
     return 0;
 }
 
-int fp_access_add(fp_access_config *cfg, fp_access_kind kind, const char *spec) {
+int fastp2p_access_add(fastp2p_access_config *cfg, fastp2p_access_kind kind, const char *spec) {
     char text[64];
-    if (!spec || strlen(spec) >= sizeof(text) || cfg->count >= FP_ACCESS_LISTENERS)
+    if (!spec || strlen(spec) >= sizeof(text) || cfg->count >= FASTP2P_ACCESS_LISTENERS)
         return -1;
     strcpy(text, spec);
-    fp_access_rule r = {.kind = kind};
-    if (kind != FP_ACCESS_SOCKS) {
+    fastp2p_access_rule r = {.kind = kind};
+    if (kind != FASTP2P_ACCESS_SOCKS) {
         char *host = strchr(text, ':');
         if (!host)
             return -1;
@@ -128,16 +128,16 @@ int fp_access_add(fp_access_config *cfg, fp_access_kind kind, const char *spec) 
         strcpy(r.host, host);
     }
     if (port_number(text, &r.port) || r.port < 1024 ||
-        inbound_port(cfg, kind == FP_ACCESS_UDP, r.port))
+        inbound_port(cfg, kind == FASTP2P_ACCESS_UDP, r.port))
         return -1;
     for (unsigned i = 0; i < cfg->count; ++i)
-        if (cfg->rules[i].port == r.port && (cfg->rules[i].kind == FP_ACCESS_UDP) == (kind == FP_ACCESS_UDP))
+        if (cfg->rules[i].port == r.port && (cfg->rules[i].kind == FASTP2P_ACCESS_UDP) == (kind == FASTP2P_ACCESS_UDP))
             return -1;
     cfg->rules[cfg->count++] = r;
     return 0;
 }
 
-static void release(fp_access *a, flow *f) {
+static void release(fastp2p_access *a, flow *f) {
     if (!f->phase)
         return;
     if (f->phase == ASSOC) {
@@ -154,7 +154,7 @@ static void release(fp_access *a, flow *f) {
     *f = (flow){0};
 }
 
-static flow *allocate_flow(fp_access *a, enum phase phase, op_socket fd, uint64_t now) {
+static flow *allocate_flow(fastp2p_access *a, enum phase phase, op_socket fd, uint64_t now) {
     for (unsigned i = 0; i < FP_ACCESS_FLOWS; ++i) {
         flow *f = &a->flows[i];
         if (f->phase)
@@ -182,16 +182,16 @@ static flow *allocate_flow(fp_access *a, enum phase phase, op_socket fd, uint64_
 
 /* An explicit local allow list replaces managed grants. Never expose our
  * own SOCKS and forward listeners via a wildcard grant. */
-static bool permitted(fp_access *a, uint32_t src, uint32_t dst, bool udp, uint16_t port,
+static bool permitted(fastp2p_access *a, uint32_t src, uint32_t dst, bool udp, uint16_t port,
                       fp_access_target *target) {
     bool granted;
     if (fp_access_source(a->client, src, dst, target, udp, port, &granted))
         return false;
     if (!port) /* Mesh ICMP Echo has no service socket. */
         return true;
-    const fp_access_config *cfg = &a->config;
+    const fastp2p_access_config *cfg = &a->config;
     for (unsigned i = 0; i < cfg->count; ++i)
-        if (cfg->rules[i].port == port && (cfg->rules[i].kind == FP_ACCESS_UDP) == udp)
+        if (cfg->rules[i].port == port && (cfg->rules[i].kind == FASTP2P_ACCESS_UDP) == udp)
             return false;
     if (!cfg->inbound_count)
         return granted;
@@ -202,7 +202,7 @@ static bool permitted(fp_access *a, uint32_t src, uint32_t dst, bool udp, uint16
     return false;
 }
 
-static bool current(fp_access *a, flow *f) {
+static bool current(fastp2p_access *a, flow *f) {
     fp_access_target t;
     if (f->inbound)
         return permitted(a, f->target.remote, f->target.local, f->phase == UDP_SERVICE,
@@ -218,7 +218,7 @@ static int reply(flow *f, unsigned status, const op_addr *addr) {
     return op_buffer_add(&f->down, buf, n, WINDOW);
 }
 
-static void fail(fp_access *a, flow *f, unsigned status, uint64_t now) {
+static void fail(fastp2p_access *a, flow *f, unsigned status, uint64_t now) {
     if (f->socks.state == SOCKS_TARGET && (f->phase == GREETING || f->phase == OPENING) &&
         !reply(f, status, NULL)) {
         f->phase = DRAIN;
@@ -228,7 +228,7 @@ static void fail(fp_access *a, flow *f, unsigned status, uint64_t now) {
     }
 }
 
-static void connect_peer(fp_access *a, flow *f, const char *host, uint16_t port, uint64_t now) {
+static void connect_peer(fastp2p_access *a, flow *f, const char *host, uint16_t port, uint64_t now) {
     if (fp_access_lookup(a->client, host, &f->target)) {
         fail(a, f, 2, now);
         return;
@@ -239,7 +239,7 @@ static void connect_peer(fp_access *a, flow *f, const char *host, uint16_t port,
     fp_random(&f->base, sizeof(f->base));
 }
 
-static void handshake(fp_access *a, flow *f, uint64_t now) {
+static void handshake(fastp2p_access *a, flow *f, uint64_t now) {
     while (f->phase == GREETING && op_buffer_size(&f->up)) {
         uint8_t out[OP_SOCKS_MAX_REPLY];
         size_t used, n;
@@ -283,7 +283,7 @@ static void handshake(fp_access *a, flow *f, uint64_t now) {
 
 /* The local service is contacted only after the remote TCP handshake. Never
  * open a socket to a destination IP supplied by an incoming packet. */
-static void reset_or_release(fp_access *a, flow *f, uint64_t now) {
+static void reset_or_release(fastp2p_access *a, flow *f, uint64_t now) {
     if (!f->inbound || f->phase == UDP_SERVICE || f->phase == SYN_RECEIVED || f->phase == SEND_RESET ||
         (f->fin_acked && f->peer_fin)) {
         release(a, f);
@@ -297,7 +297,7 @@ static void reset_or_release(fp_access *a, flow *f, uint64_t now) {
     f->deadline = now + SECOND;
 }
 
-static void pump_flow(fp_access *a, flow *f, uint64_t now) {
+static void pump_flow(fastp2p_access *a, flow *f, uint64_t now) {
     if (!f->phase)
         return;
     if (now >= f->deadline) {
@@ -363,17 +363,17 @@ static void pump_flow(fp_access *a, flow *f, uint64_t now) {
         handshake(a, f, now);
 }
 
-uint16_t fp_access_port(const fp_access *a, unsigned index) {
+uint16_t fastp2p_access_port(const fastp2p_access *a, unsigned index) {
     op_addr addr;
     return index < a->config.count && !op_addr_socketname(a->sockets[index], &addr) ?
            op_addr_port(&addr) : 0;
 }
 
-static int forward_index(const fp_access *a, const fp_access_rule *rule) {
-    if (!a || !rule || rule->kind == FP_ACCESS_SOCKS)
+static int forward_index(const fastp2p_access *a, const fastp2p_access_rule *rule) {
+    if (!a || !rule || rule->kind == FASTP2P_ACCESS_SOCKS)
         return -1;
     for (unsigned i = 0; i < a->config.count; ++i) {
-        const fp_access_rule *r = &a->config.rules[i];
+        const fastp2p_access_rule *r = &a->config.rules[i];
         if (r->kind == rule->kind && r->port == rule->port &&
             r->target == rule->target && !strcmp(r->host, rule->host))
             return (int)i;
@@ -381,32 +381,32 @@ static int forward_index(const fp_access *a, const fp_access_rule *rule) {
     return -1;
 }
 
-int fp_access_listening(const fp_access *a, const fp_access_rule *rule) {
+int fastp2p_access_listening(const fastp2p_access *a, const fastp2p_access_rule *rule) {
     return forward_index(a, rule) >= 0;
 }
 
 /* The control channel runs on the pump thread. An unavailable saved rule can
  * be repaired or removed even if its listener could not open at startup. */
-int fp_access_change_forward(fp_access *a, const fp_access_rule *before, const fp_access_rule *after,
+int fastp2p_access_change_forward(fastp2p_access *a, const fastp2p_access_rule *before, const fastp2p_access_rule *after,
                              int (*persist)(void *), void *context) {
     int old = forward_index(a, before);
     op_socket fd = -1;
     bool reuse = false;
     if (after) {
-        if (!a || (after->kind != FP_ACCESS_TCP && after->kind != FP_ACCESS_UDP) ||
+        if (!a || (after->kind != FASTP2P_ACCESS_TCP && after->kind != FASTP2P_ACCESS_UDP) ||
             !after->host[0] || !after->target || after->port < 1024 ||
-            (old < 0 && a->config.count >= FP_ACCESS_LISTENERS) ||
-            inbound_port(&a->config, after->kind == FP_ACCESS_UDP, after->port))
+            (old < 0 && a->config.count >= FASTP2P_ACCESS_LISTENERS) ||
+            inbound_port(&a->config, after->kind == FASTP2P_ACCESS_UDP, after->port))
             return -1;
         for (unsigned i = 0; i < a->config.count; ++i) {
-            const fp_access_rule *r = &a->config.rules[i];
-            if (r->port == after->port && (r->kind == FP_ACCESS_UDP) == (after->kind == FP_ACCESS_UDP)) {
+            const fastp2p_access_rule *r = &a->config.rules[i];
+            if (r->port == after->port && (r->kind == FASTP2P_ACCESS_UDP) == (after->kind == FASTP2P_ACCESS_UDP)) {
                 if ((int)i != old)
                     return -1;
                 reuse = true;
             }
         }
-        fd = reuse ? a->sockets[old] : fp_access_listener(after->kind == FP_ACCESS_UDP, after->port);
+        fd = reuse ? a->sockets[old] : fp_access_listener(after->kind == FASTP2P_ACCESS_UDP, after->port);
         if (fd < 0)
             return -1;
     }
@@ -438,13 +438,13 @@ int fp_access_change_forward(fp_access *a, const fp_access_rule *before, const f
     return 0;
 }
 
-void fp_access_pump(fp_access *a) {
+void fastp2p_access_pump(fastp2p_access *a) {
     if (!a)
         return;
     uint64_t now = op_monotonic_ns();
     for (unsigned i = 0; i < a->config.count; ++i) {
-        const fp_access_rule *r = &a->config.rules[i];
-        if (r->kind == FP_ACCESS_UDP)
+        const fastp2p_access_rule *r = &a->config.rules[i];
+        if (r->kind == FASTP2P_ACCESS_UDP)
             continue;
         for (int j = 0; j < 8; ++j) {
             op_socket fd = op_accept(a->sockets[i], NULL, NULL);
@@ -455,7 +455,7 @@ void fp_access_pump(fp_access *a) {
                 op_close(fd);
                 break;
             }
-            if (r->kind == FP_ACCESS_SOCKS)
+            if (r->kind == FASTP2P_ACCESS_SOCKS)
                 f->socks.state = SOCKS_GREETING;
             else {
                 f->forward_fd = a->sockets[i];
@@ -653,7 +653,7 @@ static void accept_syn(flow *f, const fp_segment *s) {
     f->cwnd = 4 * f->mss;
 }
 
-static int udp_deliver(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+static int udp_deliver(fastp2p_access *a, flow *f, const fp_segment *s, uint64_t now) {
     if (op_send(f->fd, s->data, s->length, MSG_DONTWAIT) != (op_ssize)s->length) {
         release(a, f);
         return -1;
@@ -664,7 +664,7 @@ static int udp_deliver(fp_access *a, flow *f, const fp_segment *s, uint64_t now)
 
 /* Each remote tuple gets a distinct connected datagram socket. Kernel filtering
  * limits replies to the chosen local service, including for zero-length UDP. */
-static int udp_response(fp_access *a, flow *f, uint8_t *packet, size_t cap, uint64_t now) {
+static int udp_response(fastp2p_access *a, flow *f, uint8_t *packet, size_t cap, uint64_t now) {
     uint8_t buf[FP_APP_UDP + 1];
     op_ssize n = op_recv(f->fd, buf, sizeof(buf), MSG_DONTWAIT);
     if (n < 0) {
@@ -680,7 +680,7 @@ static int udp_response(fp_access *a, flow *f, uint8_t *packet, size_t cap, uint
     return fp_segment_encode(&out, packet, cap);
 }
 
-static int passive_open(fp_access *a, const fp_segment *s, uint64_t now) {
+static int passive_open(fastp2p_access *a, const fp_segment *s, uint64_t now) {
     fp_access_target t;
     if ((!s->udp && !initial_syn(s)) || !permitted(a, s->src, s->dst, s->udp, s->dport, &t))
         return -1;
@@ -721,7 +721,7 @@ static int passive_open(fp_access *a, const fp_segment *s, uint64_t now) {
     return 0;
 }
 
-static int finish_passive_open(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+static int finish_passive_open(fastp2p_access *a, flow *f, const fp_segment *s, uint64_t now) {
     if (initial_syn(s) && s->seq + 1 == f->next_rx) {
         /* The ACK for the previous SYN-ACK is still valid. */
         if (f->syn_sent)
@@ -753,7 +753,7 @@ static int finish_passive_open(fp_access *a, flow *f, const fp_segment *s, uint6
     return s->length || (s->flags & FP_FIN) ? receive_data(f, s) : 0;
 }
 
-static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+static int tcp_in(fastp2p_access *a, flow *f, const fp_segment *s, uint64_t now) {
     if (f->phase == SYN_RECEIVED)
         return finish_passive_open(a, f, s, now);
     if (f->phase == SEND_RESET)
@@ -840,7 +840,7 @@ static bool same_endpoint(const op_addr *a, const op_addr *b) {
     return op_addr_port(a) == op_addr_port(b) && op_addr_equal(a, b);
 }
 
-static int udp_out(fp_access *a, op_socket fd, const fp_access_rule *rule, flow *parent,
+static int udp_out(fastp2p_access *a, op_socket fd, const fastp2p_access_rule *rule, flow *parent,
                    uint8_t *packet, size_t cap, uint64_t now) {
     uint8_t buf[FP_APP_UDP + 263];
     op_addr addr = {0};
@@ -901,7 +901,7 @@ static int udp_out(fp_access *a, op_socket fd, const fp_access_rule *rule, flow 
 }
 
 static int read_packet(void *user, uint8_t *packet, size_t cap) {
-    fp_access *a = user;
+    fastp2p_access *a = user;
     unsigned slots = FP_ACCESS_FLOWS + a->config.count + 1;
     uint64_t now = op_monotonic_ns();
     for (unsigned k = 0; k < slots; ++k) {
@@ -923,8 +923,8 @@ static int read_packet(void *user, uint8_t *packet, size_t cap) {
             }
         } else if (i >= FP_ACCESS_FLOWS) {
             unsigned j = i - FP_ACCESS_FLOWS;
-            const fp_access_rule *r = &a->config.rules[j];
-            if (r->kind == FP_ACCESS_UDP)
+            const fastp2p_access_rule *r = &a->config.rules[j];
+            if (r->kind == FASTP2P_ACCESS_UDP)
                 n = udp_out(a, a->sockets[j], r, NULL, packet, cap, now);
         } else {
             flow *f = &a->flows[i];
@@ -946,7 +946,7 @@ static int read_packet(void *user, uint8_t *packet, size_t cap) {
 }
 
 static int write_packet(void *user, const uint8_t *packet, size_t length) {
-    fp_access *a = user;
+    fastp2p_access *a = user;
     uint64_t now = op_monotonic_ns();
     if (length >= 20 && packet[9] == 1) {
         if (now >= a->echo_reset) {
@@ -1002,10 +1002,10 @@ static int write_packet(void *user, const uint8_t *packet, size_t length) {
  * local readiness in the existing curl poll instead of shortening idle sleeps.
  * A full send buffer or half-closed socket must not spin the main loop. */
 static unsigned access_wait(void *user, struct curl_waitfd *out, unsigned cap) {
-    fp_access *a = user;
+    fastp2p_access *a = user;
     unsigned n = 0;
     for (unsigned i = 0; i < a->config.count && n < cap; ++i)
-        if (a->config.rules[i].kind != FP_ACCESS_UDP)
+        if (a->config.rules[i].kind != FASTP2P_ACCESS_UDP)
             out[n++] = (struct curl_waitfd){.fd = (curl_socket_t)a->sockets[i],
                                            .events = CURL_WAIT_POLLIN};
     for (unsigned i = 0; i < FP_ACCESS_FLOWS && n < cap; ++i) {
@@ -1021,11 +1021,11 @@ static unsigned access_wait(void *user, struct curl_waitfd *out, unsigned cap) {
     return n;
 }
 
-fp_access *fp_access_open(fastp2p_client *client, const fp_access_config *cfg) {
-    if (!cfg || (!cfg->count && !cfg->inbound_count) || cfg->count > FP_ACCESS_LISTENERS ||
-        cfg->inbound_count > FP_ACCESS_LISTENERS)
+fastp2p_access *fastp2p_access_open(fastp2p_client *client, const fastp2p_access_config *cfg) {
+    if (!cfg || (!cfg->count && !cfg->inbound_count) || cfg->count > FASTP2P_ACCESS_LISTENERS ||
+        cfg->inbound_count > FASTP2P_ACCESS_LISTENERS)
         return NULL;
-    fp_access *a = calloc(1, sizeof(*a));
+    fastp2p_access *a = calloc(1, sizeof(*a));
     if (!a)
         return NULL;
     fp_random(&a->port, sizeof(a->port));
@@ -1033,22 +1033,22 @@ fp_access *fp_access_open(fastp2p_client *client, const fp_access_config *cfg) {
     a->config.inbound_count = cfg->inbound_count;
     memcpy(a->config.inbound, cfg->inbound, sizeof(cfg->inbound));
     for (unsigned i = 0; i < cfg->count; ++i) {
-        const fp_access_rule *r = &cfg->rules[i];
-        a->sockets[i] = fp_access_listener(r->kind == FP_ACCESS_UDP, r->port);
+        const fastp2p_access_rule *r = &cfg->rules[i];
+        a->sockets[i] = fp_access_listener(r->kind == FASTP2P_ACCESS_UDP, r->port);
         if (a->sockets[i] < 0) {
-            fp_access_close(a);
+            fastp2p_access_close(a);
             return NULL;
         }
         a->config.rules[a->config.count++] = *r;
     }
     if (fp_access_bind(client, read_packet, write_packet, access_wait, a)) {
-        fp_access_close(a);
+        fastp2p_access_close(a);
         return NULL;
     }
     return a;
 }
 
-void fp_access_close(fp_access *a) {
+void fastp2p_access_close(fastp2p_access *a) {
     if (!a)
         return;
     for (unsigned i = 0; i < FP_ACCESS_FLOWS; ++i)

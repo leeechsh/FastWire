@@ -7,7 +7,7 @@
 #define HASH "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
 static json_object *parse(const char *text) {
-    json_object *j = op_json(text, strlen(text));
+    json_object *j = fp_json_text(text, strlen(text), FP_MAX_JSON);
     assert(j);
     return j;
 }
@@ -84,7 +84,7 @@ static void check_metadata(void) {
     json_object_object_add(j,"prerelease",json_object_new_boolean(1));
     assert(!metadata(&job,j));
     json_object_object_add(j,"prerelease",json_object_new_boolean(0));
-    json_object *asset=json_object_array_get_idx(op_get(j,"assets"),0);
+    json_object *asset=json_object_array_get_idx(field(j,"assets"),0);
     json_object_object_add(asset,"name",json_object_new_string("wrong-platform"));
     assert(!metadata(&job,j));
     json_object_object_add(asset,"name",json_object_new_string(fp_release_asset()));
@@ -112,15 +112,15 @@ static void check_public_api(void) {
     assert(curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK);
     job.metadata=malloc(FP_MAX_JSON);
     assert(job.metadata && fetch(&job,FP_API,0));
-    json_object *o=op_json(job.metadata,job.used);
+    json_object *o=fp_json_text(job.metadata,job.used,FP_MAX_JSON);
     unsigned fields[FP_TAG_FIELDS];
     const char *tag=string_field(o,"tag_name");
     assert(parse_tag(tag,fields));
-    json_object *assets=op_get(o,"assets");
+    json_object *assets=field(o,"assets");
     for (size_t i=0;i<json_object_array_length(assets);++i) {
         json_object *a=json_object_array_get_idx(assets,i);
         if (strcmp(string_field(a,"name"),"SHA256SUMS.txt")) continue;
-        job.size=op_integer(a,"size");
+        job.size=integer_field(a,"size");
         const char *d=string_field(a,"digest");
         assert(job.size && job.size<65536 && strlen(d)==71 && !strncmp(d,"sha256:",7));
         memcpy(job.digest,d+7,65);

@@ -1,7 +1,7 @@
 #include "install.h"
 #include "identity_file.h"
 #include "log_rotation.h"
-#include "platform.h"
+#include "local_io.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -426,7 +426,7 @@ int fastp2p_enable_autostart(const char *profile, const char *ca) {
 
 void fastp2p_runtime_tick(void) {
     static uint64_t next;
-    uint64_t now = op_monotonic_ns();
+    uint64_t now = local_clock_ns();
     if (next && now < next)
         return;
     next = now + UINT64_C(500000000);

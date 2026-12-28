@@ -1,5 +1,5 @@
 #include "fastp2p.h"
-#include "../../src/rule_update.h"
+#include "fastp2p_service.h"
 #include "bootstrap.h"
 #include <jni.h>
 #include <inttypes.h>
@@ -14,7 +14,7 @@ typedef struct {
     jmethodID callback;
     jmethodID config_callback;
     fastp2p_client *client;
-    fp_rule_update *rule_update;
+    fastp2p_rule_update *rule_update;
     int receiving_config;
     int callback_failed;
     int restart_requested, mobile_vpn;
@@ -51,9 +51,9 @@ static int receive_config(const char *fields, uint64_t revision, void *user) {
     }
     if (b->rule_update) {
         if (result == FASTP2P_OK)
-            fp_client_rules_commit(b->rule_update);
+            fastp2p_client_rules_commit(b->rule_update);
         else
-            fp_client_rules_abort(b->rule_update);
+            fastp2p_client_rules_abort(b->rule_update);
         b->rule_update = NULL;
     }
     if (json)
@@ -373,7 +373,7 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_prepareGatewayRules
     text[length] = 0;
     int result = FASTP2P_EINVAL;
     if (!(*env)->ExceptionCheck(env) && !memchr(text, 0, (size_t)length))
-        result = fp_client_rules_prepare(b->client, text, &b->rule_update);
+        result = fastp2p_client_rules_prepare(b->client, text, &b->rule_update);
     free(text);
     return result;
 }

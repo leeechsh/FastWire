@@ -149,6 +149,6 @@ The core executable retains the name `fastp2p`. Logs are at `/tmp/fastpeer/fastp
 
 FastPeer uses a C networking core based on [FastP2P](https://github.com/windows0041/fastp2p), which draws on [OpenP2P](https://github.com/openp2p-cn/openp2p) and [EasyTier](https://github.com/EasyTier/EasyTier). The UI uses Go and NSGo. FastPeer is distributed under the [MIT License](LICENSE).
 
-- [C SDK header](include/fastp2p.h) · [Minimal embedding example](examples/embed.c) · [UI and local control interface](ui/README.md)
+- [C SDK header](include/fastp2p.h) · [Device network service interface](include/fastp2p_service.h) · [Minimal embedding example](examples/embed.c) · [UI and local control interface](ui/README.md)
 - Hosts that manage their own packet I/O can use the [raw IPv4 callbacks and network status API (Chinese)](docs/ip-io.zh-CN.md).
 - The [build, test, and packaging workflow](.github/workflows/build.yml) uses a `fastpeer-vX.Y.Z` release tag matching `ui/VERSION` and `ui/nsgo.yaml`.

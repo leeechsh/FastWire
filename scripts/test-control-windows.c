@@ -182,7 +182,7 @@ int main(void) {
     assert(snprintf(status, sizeof(status), "%s\\status.sock", dir) < (int)sizeof(status));
     snprintf(lockfile, sizeof(lockfile), "%s.lock", path);
     assert(!fp_ui_begin("test-profile", path, 1));
-    assert(status_server != OP_INVALID_SOCKET && !strcmp(status_endpoint, status));
+    assert(status_server != LOCAL_INVALID && !strcmp(status_endpoint, status));
     check_viewer_rights(0);
     SOCKET watch = command(status, "watch");
     check_reply(watch, 1, 1);
@@ -205,7 +205,7 @@ int main(void) {
     fp_ui_close();
     assert(GetFileAttributesA(status) == INVALID_FILE_ATTRIBUTES);
     assert(!fp_ui_begin("test-profile", path, 0));
-    assert(status_server == OP_INVALID_SOCKET && GetFileAttributesA(status) == INVALID_FILE_ATTRIBUTES);
+    assert(status_server == LOCAL_INVALID && GetFileAttributesA(status) == INVALID_FILE_ATTRIBUTES);
     fp_ui_close();
     check_owner(path, status);
     assert(DeleteFileA(lockfile) && RemoveDirectoryA(dir));

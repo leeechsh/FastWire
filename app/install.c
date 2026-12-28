@@ -2,9 +2,10 @@
 #include "fastp2p.h"
 #include "enrollment.h"
 #include "identity_file.h"
-#include "platform.h"
+#include "local_io.h"
+#include "github_update.h"
 #include "bootstrap.h"
-#include "config_internal.h"
+#include "fastp2p_service.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
@@ -266,7 +267,7 @@ int fastp2p_profile_relocate(const char *source,const char *destination) {
     int result=-1;
     if(!root||!json_object_object_get_ex(root,"product",&value)||!json_object_is_type(value,json_type_string)||
        strcmp(json_object_get_string(value),"fastp2p")||
-       fp_config_validate_json(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN)))goto done;
+       fastp2p_config_validate(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN)))goto done;
     if(json_object_object_get_ex(root,"CACertFile",&value)&&json_object_is_type(value,json_type_string)&&*json_object_get_string(value)) {
         size_t length=0;unsigned char *ca=read_file(json_object_get_string(value),16384,&length);
         unsigned char hash[32];unsigned count=0;char fingerprint[65],path[4096];
@@ -426,9 +427,10 @@ static int install_token(const char *token, const char *token_file, const char *
     if (machine) fastp2p_install_step("[2/5] 正在连接网关并校验证书与密钥（最多 25 秒）…");
     if (fastp2p_client_create_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN),
                                   NULL, NULL, verified, &result, &client)) goto fail;
+    fp_github_attach(client);
     int started = !fastp2p_client_start(client);
-    uint64_t deadline = op_monotonic_ns() + UINT64_C(25000000000);
-    while (started && !result.online && !result.failed && op_monotonic_ns() < deadline && fastp2p_client_state(client) != FASTP2P_STOPPED)
+    uint64_t deadline = local_clock_ns() + UINT64_C(25000000000);
+    while (started && !result.online && !result.failed && local_clock_ns() < deadline && fastp2p_client_state(client) != FASTP2P_STOPPED)
         if (fastp2p_client_step(client, 10)) break;
     fastp2p_client_destroy(client);
     if (!result.online) {
@@ -461,7 +463,7 @@ static int install_token(const char *token, const char *token_file, const char *
         json_object_object_del(saved, "account"); /* the token takes its place */
         json_object_put(root); root = saved;
     }
-    if(fp_config_validate_json(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN))) {
+    if(fastp2p_config_validate(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN))) {
         fputs("Existing forwarding or network settings are invalid; previous service retained.\n",stderr);goto fail;
     }
     if (!no_service) {

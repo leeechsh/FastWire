@@ -1,16 +1,14 @@
 /* Local-only, bounded, nonblocking control channel. No log payloads or credentials
  * leave the service. All profile mutations run on the same thread as the core. */
-#include "platform.h"
+#include "local_io.h"
 #include "ui_control.h"
-#include "app_access.h"
 #include "github_update.h"
 #include "install.h"
 #include "update.h"
-#include "config_internal.h"
+#include "fastp2p_service.h"
 #include "config_sync.h"
 #include <openssl/sha.h>
 #include "bootstrap.h"
-#include "fp_enroll.h"
 #include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +34,7 @@
 #define LINE 2048
 #define SEC UINT64_C(1000000000)
 typedef struct {
-    op_socket fd;
+    local_socket fd;
     char input[LINE];
     size_t used;
     char *output;
@@ -45,7 +43,7 @@ typedef struct {
     uint64_t sent, deadline;
 } session;
 static session slots[SLOTS];
-static op_socket server = OP_INVALID_SOCKET;
+static local_socket server = LOCAL_INVALID;
 static char endpoint[108], profile_path[4096], intent_path[4108], host[256];
 static int port, configured, wanted, failed, machine;
 static int no_tun, socks_port = 1080, access_failed, switching;
@@ -65,7 +63,7 @@ void fp_ui_login_result(int denied) {
 }
 #ifdef _WIN32
 static HANDLE lock = INVALID_HANDLE_VALUE;
-static op_socket status_server = OP_INVALID_SOCKET;
+static local_socket status_server = LOCAL_INVALID;
 static char status_endpoint[108];
 /* Like Tailscale, the first desktop user to open FastPeer owns the service:
  * that account may operate it without elevation. Others only view. */
@@ -123,7 +121,7 @@ static void metadata(json_object *root) {
 }
 /* Local preferences live beside connection intent, outside gateway sync. */
 static json_object *mesh_apps;
-static fp_access *managed_access;
+static fastp2p_access *managed_access;
 
 static int write_intent(int enabled, int app, int proxy_port, json_object *rules) {
     json_object *o = json_object_new_object();
@@ -182,10 +180,8 @@ static const char *set_mode(json_object *q, int running) {
             return "SOCKS5 端口已被启用的端口转发规则使用";
         /* Check before tearing down the active tunnel. Startup binds again and
          * fails closed if a different process has taken the port meanwhile. */
-        op_socket fd = fp_access_listener(0, (uint16_t)next);
-        if (fd < 0)
+        if (!fastp2p_port_available("127.0.0.1", 0, (uint16_t)next))
             return "SOCKS5 端口不可用，请更换端口";
-        op_close(fd);
     }
     if (save_intent(wanted, app, next))
         return "无法保存接入模式";
@@ -251,7 +247,7 @@ static const char *app_bind(json_object *a) {
 
 /* Only local loopback -> mesh /32. Never pass these records to config_sync
  * or create a legacy app tunnel. The IP adapter resolves peers on demand. */
-static int mesh_rule(json_object *a, fp_access_rule *rule) {
+static int mesh_rule(json_object *a, fastp2p_access_rule *rule) {
     const char *peer = str(a, "PeerNode"), *proto = str(a, "Protocol");
     json_object *dst = get(a, "DstPort");
     if (!valid_port(get(a, "SrcPort")) || !json_object_is_type(dst, json_type_int) ||
@@ -260,23 +256,23 @@ static int mesh_rule(json_object *a, fp_access_rule *rule) {
         strcmp(str(a, "UnderlayProtocol"), "mesh") || *str(a, "DstHost") ||
         !*peer || strlen(peer) >= sizeof(rule->host) || strchr(peer, ':'))
         return -1;
-    *rule = (fp_access_rule){.kind = !strcmp(proto, "udp") ? FP_ACCESS_UDP : FP_ACCESS_TCP,
+    *rule = (fastp2p_access_rule){.kind = !strcmp(proto, "udp") ? FASTP2P_ACCESS_UDP : FASTP2P_ACCESS_TCP,
                              .port = (uint16_t)json_object_get_int(get(a, "SrcPort")),
                              .target = (uint16_t)json_object_get_int(dst)};
     strcpy(rule->host, peer);
     return 0;
 }
 
-void fp_ui_set_access(fp_access *access) {
+void fp_ui_set_access(fastp2p_access *access) {
     managed_access = access;
     if (!access)
         return;
     for (size_t i = 0; i < app_count(mesh_apps); ++i) {
         json_object *a = json_object_array_get_idx(mesh_apps, i);
-        fp_access_rule r;
+        fastp2p_access_rule r;
         /* Isolate a single occupied port. The snapshot reports it individually. */
         if (app_enabled(a) && !mesh_rule(a, &r))
-            fp_access_change_forward(access, NULL, &r, NULL, NULL);
+            fastp2p_access_change_forward(access, NULL, &r, NULL, NULL);
     }
 }
 
@@ -285,18 +281,18 @@ static int persist_mesh(void *rules) {
 }
 
 static const char *apply_mesh(json_object *apps, json_object *before, json_object *after) {
-    fp_access_rule from, to;
+    fastp2p_access_rule from, to;
     unsigned active = 0;
     for (size_t i = 0; i < app_count(apps); ++i)
         if (app_enabled(json_object_array_get_idx(apps, i)))
             ++active;
-    if (active >= FP_ACCESS_LISTENERS)
+    if (active >= FASTP2P_ACCESS_LISTENERS)
         return "Mesh 规则已达监听上限，请先停用其他规则";
     if (after && mesh_rule(after, &to))
         return "Mesh 规则无效，请检查节点名、组网 IPv4 和端口";
     if (managed_access) {
         int remove = before && app_enabled(before) && !mesh_rule(before, &from);
-        int rc = fp_access_change_forward(managed_access, remove ? &from : NULL,
+        int rc = fastp2p_access_change_forward(managed_access, remove ? &from : NULL,
                                           after && app_enabled(after) ? &to : NULL, persist_mesh, apps);
         if (rc)
             return rc == -2 ? "无法保存 Mesh 规则" : "无法监听本机端口，请检查端口占用或权限";
@@ -345,11 +341,11 @@ static void forward_status(fastp2p_client *c, json_object *status) {
             via = (json_object_get_int(get(a, "PunchPriority")) & 2) ? "tcp" : "quic";
         const char *state = "disabled";
         if (enabled && i >= legacy) {
-            fp_access_rule r;
+            fastp2p_access_rule r;
             state = !no_tun ? "paused" : !c ? "stopped" :
-                    !mesh_rule(a, &r) && fp_access_listening(managed_access, &r) ? "listening" : "unavailable";
+                    !mesh_rule(a, &r) && fastp2p_access_listening(managed_access, &r) ? "listening" : "unavailable";
         } else if (enabled) {
-            state = fp_ui_forward_state(c, !strcmp(proto, "udp"), local);
+            state = fastp2p_client_forward_state(c, !strcmp(proto, "udp"), (uint16_t)local);
         }
         json_object_object_add(v, "name", json_object_new_string(str(a, "AppName")));
         json_object_object_add(v, "bind", json_object_new_string(app_bind(a)));
@@ -444,7 +440,7 @@ static const char *edit_forward(json_object *apps, json_object *q, fastp2p_clien
                 !strcmp(str(a, "Protocol"), str(other, "Protocol")))
                 return "相同协议的本机端口已被其他转发规则使用";
         }
-        if (!c && !fp_ui_forward_available(app_bind(a), !strcmp(str(a, "Protocol"), "udp"), (uint16_t)local))
+        if (!c && !fastp2p_port_available(app_bind(a), !strcmp(str(a, "Protocol"), "udp"), (uint16_t)local))
             return "无法监听本机端口，请检查端口占用或权限";
     }
     return NULL;
@@ -499,7 +495,7 @@ static const char *change_forward(fastp2p_client *c, json_object *q) {
             err = fp_config_sync_apply_apps(c, root, apps);
         } else if (!err) {
             json_object_object_add(root, "apps", json_object_get(apps));
-            if (fp_config_validate_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN)))
+            if (fastp2p_config_validate(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN)))
                 err = "转发配置无效，请检查节点名、地址和端口冲突";
             else if (persist(profile_path, root))
                 err = "无法保存配置";
@@ -583,7 +579,7 @@ static int update_unconfirmed(void) {
 
 /* Takes two steps while a client runs: the main loop ends it first. */
 static void retire_token(fastp2p_client *c) {
-    uint64_t now = op_monotonic_ns();
+    uint64_t now = local_clock_ns();
     if (!outdated || now < next_retire)
         return;
     next_retire = now + SEC;
@@ -664,7 +660,7 @@ static const char *configure(json_object *q) {
         json_object_object_del(n, "AutoNode");
         json_object_object_del(n, "NodeHint");
     }
-    int bad = fp_config_validate_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
+    int bad = fastp2p_config_validate(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
     const char *err = bad ? "配置无效" : NULL;
     if (!err && (intent(0) || persist(profile_path, root)))
         err = "无法保存配置";
@@ -674,11 +670,11 @@ static const char *configure(json_object *q) {
     return err;
 }
 static void drop(session *s) {
-    if (s->fd != OP_INVALID_SOCKET)
-        op_close(s->fd);
+    if (s->fd != LOCAL_INVALID)
+        local_close(s->fd);
     free(s->output);
     OPENSSL_cleanse(s, sizeof(*s));
-    s->fd = OP_INVALID_SOCKET;
+    s->fd = LOCAL_INVALID;
 }
 static void queue(session *s, const char *line) {
     size_t n = strlen(line);
@@ -691,7 +687,7 @@ static void queue(session *s, const char *line) {
     s->output[n] = '\n';
     s->length = n + 1;
     s->offset = 0;
-    s->deadline = op_monotonic_ns() + 3 * SEC;
+    s->deadline = local_clock_ns() + 3 * SEC;
 }
 
 /* Sign in to an account with the device key the gateway checks. Only the
@@ -720,13 +716,8 @@ static const char *login_sign(session *s, json_object *q) {
         snprintf(local, sizeof(local), "%s.relay-id", profile_path);
         path = local;
     }
-    EVP_PKEY *key = fp_enroll_open(path);
     uint8_t pub[32], sig[64];
-    size_t len = sizeof(pub);
-    int ok = key && EVP_PKEY_get_raw_public_key(key, pub, &len) == 1 && len == sizeof(pub) &&
-             (!n || fp_enroll_sign(key, (const uint8_t *)msg, n, sig));
-    EVP_PKEY_free(key);
-    if (!ok)
+    if (fastp2p_device_sign(path, msg, n, pub, sig))
         return "无法读取本机设备密钥";
     char hex[2 * sizeof(sig) + 1];
     json_object *reply = json_object_new_object();
@@ -743,6 +734,35 @@ static const char *login_sign(session *s, json_object *q) {
     json_object_put(reply);
     return NULL;
 }
+/* Copy the engine's report into a reply. */
+static void add_report(json_object *to, const fastp2p_client *c, unsigned parts) {
+    char *text = fastp2p_client_report(c, parts);
+    json_object *report = text ? json_tokener_parse(text) : NULL;
+    fastp2p_free(text);
+    if (!report)
+        return;
+    json_object_object_foreach(report, name, value)
+        json_object_object_add(to, name, json_object_get(value));
+    json_object_put(report);
+}
+
+static const char *ping(fastp2p_client *c, const char *peer) {
+    switch (fastp2p_client_ping(c, peer)) {
+    case FASTP2P_OK: return NULL;
+    case FASTP2P_ESTATE: return "没有可测试的直连隧道";
+    default: return "部分延迟测试发送失败";
+    }
+}
+
+static const char *node_maintenance(fastp2p_client *c, const char *peer, const char *action) {
+    switch (fastp2p_client_relay_maintenance(c, peer, action)) {
+    case FASTP2P_OK: return NULL;
+    case FASTP2P_ESTATE: return "节点未就绪";
+    case FASTP2P_ELIMIT: return "节点中继忙或已有维护任务";
+    default: return "无可用的目标节点中继通道";
+    }
+}
+
 static void sample(fastp2p_client *c) {
     static const char *states[] = {"stopped", "connecting", "online", "reconnecting"};
     json_object *o = json_object_new_object(), *v = json_object_new_object();
@@ -761,13 +781,13 @@ static void sample(fastp2p_client *c) {
     if (c)
         json_object_object_add(v, "node", json_object_new_string(fastp2p_client_node(c)));
     json_object_object_add(v, "canPing", json_object_new_boolean(1));
-    fp_ui_add_network_status(c, v);
+    add_report(v, c, FASTP2P_REPORT_NETWORK);
     json_object_object_add(v, "mode", json_object_new_string(no_tun ? "no-tun" : "tun"));
     json_object_object_add(v, "socksListening", json_object_new_boolean(c && no_tun));
     /* Serialize the public view before adding any operator-only metadata. */
     json_object_object_add(v, "readOnly", json_object_new_boolean(1));
 #ifdef _WIN32
-    if (machine && status_server != OP_INVALID_SOCKET && !owner_sid)
+    if (machine && status_server != LOCAL_INVALID && !owner_sid)
         json_object_object_add(v, "claimable", json_object_new_boolean(1));
 #endif
     if (failed || rejected)
@@ -775,7 +795,7 @@ static void sample(fastp2p_client *c) {
             rejected ? "网关拒绝登录，请联系管理员" : "客户端无法启动，请联系管理员"));
     char *view = strdup(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
     json_object_object_add(v, "readOnly", json_object_new_boolean(0));
-    fp_ui_add_site_details(c, v);
+    add_report(v, c, FASTP2P_REPORT_NETWORK | FASTP2P_REPORT_SITES);
     json_object_object_add(v, "socksPort", json_object_new_int(socks_port));
     json_object_object_add(v, "host", json_object_new_string(host));
     json_object_object_add(v, "port", json_object_new_int(port));
@@ -819,7 +839,7 @@ static void request(session *s, fastp2p_client *c) {
         const char *peer = str(q, "peer");
         int all = json_object_is_type(get(q, "all"), json_type_boolean) &&
                   json_object_get_boolean(get(q, "all"));
-        err = (all == !!*peer) ? "请选择单个节点或全部节点" : fp_ui_ping(c, peer);
+        err = (all == !!*peer) ? "请选择单个节点或全部节点" : ping(c, peer);
         next_sample = 0;
     } else if (!strcmp(cmd, "status")) {
         sample(c);
@@ -843,12 +863,12 @@ static void request(session *s, fastp2p_client *c) {
     else if (!strcmp(cmd, "forward"))
         err = change_forward(c, q);
     else if (!strcmp(cmd, "nodeMaintenance") && c) {
-        err = fp_ui_node_maintenance(c, str(q, "peer"), str(q, "action"));
+        err = node_maintenance(c, str(q, "peer"), str(q, "action"));
         next_sample = 0;
     } else if (!strcmp(cmd, "nodeTrace") && c) {
         json_object *reply = json_object_new_object();
         json_object_object_add(reply, "ok", json_object_new_boolean(1));
-        fp_ui_node_trace(c, reply);
+        add_report(reply, c, FASTP2P_REPORT_RELAY_EVENTS);
         queue(s, json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
         json_object_put(reply);
     } else if (!strcmp(cmd, "setMode"))
@@ -971,7 +991,7 @@ static int interactive_process(DWORD pid) {
     return console != 0xFFFFFFFF && console && ProcessIdToSessionId(pid, &session) && session == console;
 }
 /* Returns the account SID of the process at the other end, or NULL. */
-static PSID peer_sid(op_socket fd, DWORD *pid) {
+static PSID peer_sid(local_socket fd, DWORD *pid) {
     DWORD bytes = 0;
     ULONG id = 0;
     /* Windows fills in the PID but leaves the returned byte count at 0. */
@@ -1006,7 +1026,7 @@ static PSID peer_sid(op_socket fd, DWORD *pid) {
     return copy;
 }
 static const char *claim(session *s) {
-    if (!machine || status_server == OP_INVALID_SOCKET)
+    if (!machine || status_server == LOCAL_INVALID)
         return "不支持的本机命令";
     DWORD pid = 0;
     PSID sid = peer_sid(s->fd, &pid);
@@ -1057,15 +1077,15 @@ static int open_status_socket(void) {
     memcpy(addr.sun_path + prefix, "status.sock", sizeof("status.sock"));
     if (unlink(addr.sun_path) && errno != ENOENT)
         return -1;
-    op_socket fd = op_socket_open(AF_UNIX, SOCK_STREAM, 0);
-    if (fd == OP_INVALID_SOCKET)
+    local_socket fd = local_open();
+    if (fd == LOCAL_INVALID)
         return -1;
-    if (op_bind(fd, (struct sockaddr *)&addr, sizeof(addr))) {
-        op_close(fd);
+    if (local_bind(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+        local_close(fd);
         return -1;
     }
-    if (windows_acl(addr.sun_path, 1) || op_listen(fd, SLOTS)) {
-        op_close(fd);
+    if (windows_acl(addr.sun_path, 1) || local_listen(fd, SLOTS)) {
+        local_close(fd);
         unlink(addr.sun_path);
         return -1;
     }
@@ -1095,7 +1115,7 @@ static int socket_acl(void) {
 }
 #endif
 enum access_level { DENY, VIEW, OPERATE };
-static enum access_level peer_access(op_socket fd) {
+static enum access_level peer_access(local_socket fd) {
 #if defined(__linux__) && !defined(__ANDROID__)
     struct ucred peer;
     socklen_t len = sizeof(peer);
@@ -1164,7 +1184,7 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
     struct sockaddr_un addr = {0};
     char lockpath[160];
     if (!profile || strlen(profile) >= sizeof(profile_path) || !path ||
-        strlen(path) >= sizeof(addr.sun_path) || op_platform_init())
+        strlen(path) >= sizeof(addr.sun_path) || local_init())
         return -1;
     machine = system;
     snprintf(profile_path, sizeof(profile_path), "%s", profile);
@@ -1200,22 +1220,22 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
     /* A live instance holds the lock, so only a stale pathname can remain. */
     if (unlink(path) && errno != ENOENT)
         goto fail;
-    server = op_socket_open(AF_UNIX, SOCK_STREAM, 0);
-    if (server == OP_INVALID_SOCKET)
+    server = local_open();
+    if (server == LOCAL_INVALID)
         goto fail;
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-    if (op_bind(server, (struct sockaddr *)&addr, sizeof(addr)))
+    if (local_bind(server, (struct sockaddr *)&addr, sizeof(addr)))
         goto fail;
     snprintf(endpoint, sizeof(endpoint), "%s", path);
-    if (socket_acl() || op_listen(server, SLOTS))
+    if (socket_acl() || local_listen(server, SLOTS))
         goto fail;
 #ifdef _WIN32
     if (machine && open_status_socket())
         fputs("FastP2P read-only status socket unavailable.\n", stderr);
 #endif
     for (int i = 0; i < SLOTS; i++)
-        slots[i].fd = OP_INVALID_SOCKET;
+        slots[i].fd = LOCAL_INVALID;
     next_sample = next_poll = 0;
     json_object *r = fastp2p_profile_read(profile_path);
     metadata(r);
@@ -1239,9 +1259,9 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
     retire_token(NULL);
     return 0;
 fail:
-    if (server != OP_INVALID_SOCKET) {
-        op_close(server);
-        server = OP_INVALID_SOCKET;
+    if (server != LOCAL_INVALID) {
+        local_close(server);
+        server = LOCAL_INVALID;
     }
     if (endpoint[0]) {
         unlink(endpoint);
@@ -1269,10 +1289,10 @@ void fp_ui_failed(void) {
     next_sample = 0;
 }
 void fp_ui_tick(fastp2p_client *c, int wait) {
-    if (server == OP_INVALID_SOCKET)
+    if (server == LOCAL_INVALID)
         return;
     if (c) {
-        uint64_t now = op_monotonic_ns();
+        uint64_t now = local_clock_ns();
         if (now < next_poll)
             return;
         next_poll = now + 20000000;
@@ -1291,13 +1311,13 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
         next_sample = 0;
         previously_running = c != NULL;
     }
-    op_pollfd f[SLOTS + 2];
+    local_pollfd f[SLOTS + 2];
     int map[SLOTS], count = 1;
     memset(f, 0, sizeof(f));
     f[0].fd = server;
     f[0].events = POLLIN;
 #ifdef _WIN32
-    if (status_server != OP_INVALID_SOCKET) {
+    if (status_server != LOCAL_INVALID) {
         f[count].fd = status_server;
         f[count++].events = POLLIN;
     }
@@ -1307,12 +1327,12 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
     for (int i = 0; i < SLOTS; i++) {
         session *s = &slots[i];
         map[i] = -1;
-        if (s->fd == OP_INVALID_SOCKET)
+        if (s->fd == LOCAL_INVALID)
             continue;
         map[i] = count;
         f[count].fd = s->fd;
         f[count++].events = s->output ? POLLOUT : POLLIN;
-        if (s->fd != OP_INVALID_SOCKET && s->watch)
+        if (s->fd != LOCAL_INVALID && s->watch)
             watching = 1;
     }
 /* Never wait with unsent initial/changed state. */
@@ -1330,11 +1350,11 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
 #endif
     if (watching && !next_sample)
         timeout = 0;
-    op_poll(f, (unsigned)count, timeout);
-    uint64_t now = op_monotonic_ns();
+    local_poll(f, (unsigned)count, timeout);
+    uint64_t now = local_clock_ns();
     for (int i = 0; i < SLOTS; i++) {
         session *s = &slots[i];
-        if (s->fd == OP_INVALID_SOCKET)
+        if (s->fd == LOCAL_INVALID)
             continue;
         short ev = f[map[i]].revents;
         if (ev & (POLLERR | POLLNVAL | POLLHUP) || (s->deadline && now >= s->deadline)) {
@@ -1342,7 +1362,7 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
             continue;
         }
         if (ev & POLLOUT && s->output) {
-            op_ssize n = op_send(s->fd, s->output + s->offset, s->length - s->offset, MSG_NOSIGNAL);
+            local_ssize n = local_send(s->fd, s->output + s->offset, s->length - s->offset);
             if (n <= 0) {
                 drop(s);
                 continue;
@@ -1363,7 +1383,7 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
                 drop(s);
                 continue;
             }
-            op_ssize n = op_recv(s->fd, s->input + s->used, sizeof(s->input) - 1 - s->used, 0);
+            local_ssize n = local_recv(s->fd, s->input + s->used, sizeof(s->input) - 1 - s->used);
             if (n <= 0) {
                 drop(s);
                 continue;
@@ -1379,17 +1399,17 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
     for (int listener = 0; listener < listeners; ++listener) {
         if (!(f[listener].revents & POLLIN))
             continue;
-        op_socket fd = op_accept(f[listener].fd, NULL, NULL);
-        if (fd != OP_INVALID_SOCKET) {
+        local_socket fd = local_accept(f[listener].fd);
+        if (fd != LOCAL_INVALID) {
             /* The accepting listener fixes the role for this connection. */
             enum access_level access = listener == 0 ? peer_access(fd) : VIEW;
             /* Public watches must not consume all operator connections. */
             int limit = access == VIEW ? SLOTS - 2 : SLOTS;
             int i = 0;
-            while (i < limit && slots[i].fd != OP_INVALID_SOCKET)
+            while (i < limit && slots[i].fd != LOCAL_INVALID)
                 i++;
             if (i == limit || access == DENY)
-                op_close(fd);
+                local_close(fd);
             else {
                 slots[i].fd = fd;
                 slots[i].read_only = access == VIEW;
@@ -1400,7 +1420,7 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
     int sampled = 0;
     for (int i = 0; i < SLOTS; i++) {
         session *s = &slots[i];
-        if (s->fd == OP_INVALID_SOCKET || !s->watch || s->output)
+        if (s->fd == LOCAL_INVALID || !s->watch || s->output)
             continue;
         if (!sampled && now >= next_sample) {
             sample(c);
@@ -1414,18 +1434,18 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
     }
 }
 void fp_ui_close(void) {
-    if (server == OP_INVALID_SOCKET)
+    if (server == LOCAL_INVALID)
         return;
     for (int i = 0; i < SLOTS; i++)
         drop(&slots[i]);
-    op_close(server);
-    server = OP_INVALID_SOCKET;
+    local_close(server);
+    server = LOCAL_INVALID;
     unlink(endpoint);
     endpoint[0] = 0;
 #ifdef _WIN32
-    if (status_server != OP_INVALID_SOCKET) {
-        op_close(status_server);
-        status_server = OP_INVALID_SOCKET;
+    if (status_server != LOCAL_INVALID) {
+        local_close(status_server);
+        status_server = LOCAL_INVALID;
         unlink(status_endpoint);
         status_endpoint[0] = 0;
     }

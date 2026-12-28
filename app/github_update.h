@@ -2,6 +2,7 @@
 #define FP_GITHUB_UPDATE_H
 #include <stdint.h>
 #include <json-c/json.h>
+#include "fastp2p_service.h"
 
 typedef struct fp_github_job fp_github_job;
 const char *fp_release_tag(void);
@@ -16,4 +17,6 @@ fp_github_job *fp_github_start(json_object *order);
 enum { FP_GITHUB_SUPERVISED = 2 };
 int fp_github_finish(fp_github_job **job, uint64_t *id, const char **failure);
 void fp_github_cancel(fp_github_job **job);
+/* Let this client accept release checks from the gateway. */
+int fp_github_attach(fastp2p_client *client);
 #endif

@@ -3,14 +3,10 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
-#include <curl/curl.h>
 
-CURLcode fp_tls_set_ca(CURL *curl, const char *file, const char *pem);
 FILE *fp_update_create(const char *path);
 int fp_update_managed(void);
 int fp_update_own_path(char *out, size_t length);
-
-void fp_update_set_dir(const char *dir);
 
 int fp_update_stage_path(char *out, size_t length);
 void fp_update_discard(const char *path);

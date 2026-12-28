@@ -1,8 +1,8 @@
 #include "config_sync.h"
-#include "config_internal.h"
+#include "fastp2p_service.h"
 #include "config_merge.h"
 #include "install.h"
-#include "platform.h"
+#include "local_io.h"
 #include <openssl/evp.h>
 #include <errno.h>
 #include <stdio.h>
@@ -17,6 +17,12 @@ static struct {
     int machine,pending,reload,online;
 } sync_state;
 static int boot_rejection_cleared;
+static void (*event_log)(fastp2p_client *, const char *);
+void fp_config_sync_set_log(void (*log)(fastp2p_client *, const char *)) { event_log = log; }
+static void log_event(fastp2p_client *client, const char *message) {
+    if (client && event_log)
+        event_log(client, message);
+}
 static json_object *get(json_object *root,const char *key) {
     json_object *value=NULL;if(root)json_object_object_get_ex(root,key,&value);return value;
 }
@@ -115,7 +121,7 @@ static void log_applied(fastp2p_client *client, uint64_t revision, size_t bytes,
     snprintf(note, sizeof(note), "config: applied revision=%llu bytes=%llu hot=%d udp=%u tcp=%u",
              (unsigned long long)revision, (unsigned long long)bytes, hot,
              list_count(network, "UDPSTUNServers"), list_count(network, "TCPSTUNServers"));
-    fp_client_event(client, note);
+    log_event(client, note);
 }
 static void log_save_failure(fastp2p_client *client, const char *path, int error) {
     const char *leaf = path ? path : "";
@@ -129,14 +135,14 @@ static void log_save_failure(fastp2p_client *client, const char *path, int error
     snprintf(note, sizeof(note), "config: save failed errno=%d path=%s", error,
              slash ? slash + 1 : leaf);
     fprintf(stderr, "%s\n", note);
-    fp_client_event(client, note);
+    log_event(client, note);
 }
 static void log_validate(fastp2p_client *client, uint64_t revision, int result) {
     char note[128];
     snprintf(note, sizeof(note), "config: validate result=%d revision=%llu", result,
              (unsigned long long)revision);
     fprintf(stderr, "%s\n", note);
-    fp_client_event(client, note);
+    log_event(client, note);
 }
 static json_object *section(json_object *root, const char *key) {    json_object *value = NULL;
     if (root)
@@ -162,23 +168,26 @@ static void drop_former_peers(fastp2p_client *client, json_object *before, json_
         for (int k = 0; k < kept && !found; ++k)
             found = !strcmp(node, string(json_object_array_get_idx(now, k), "Node"));
         if (*node && !found)
-            fp_client_drop_peer(client, node);
+            fastp2p_client_drop_peer(client, node);
     }
 }
 static void apply_runtime_knobs(fastp2p_client *client, json_object *next, json_object *active) {
     json_object *network = section(next, "network"), *running = section(active, "network");
-    if (!section_equal(network, running, "UDPSTUNServers") &&
-        fp_client_stun_config(client, section(network, "UDPSTUNServers")))
-        fputs("Gateway UDP STUN servers were refused; keeping the old ones.\n", stderr);
-    if (!section_equal(network, running, "TCPSTUNServers") &&
-        fp_client_tcp_nat_reconfigure(client, section(network, "TCPSTUNServers")))
-        fputs("Gateway TCP STUN servers were refused; keeping the old ones.\n", stderr);
-    if (!section_equal(network, running, "TCPNatProbe") &&
-        fp_client_tcp_level_config(client, section(network, "TCPNatProbe")))
-        fputs("Gateway TCP probe server was refused; keeping the old one.\n", stderr);
+    static const struct { const char *name, *refused; } servers[] = {
+        {"UDPSTUNServers", "Gateway UDP STUN servers were refused; keeping the old ones.\n"},
+        {"TCPSTUNServers", "Gateway TCP STUN servers were refused; keeping the old ones.\n"},
+        {"TCPNatProbe", "Gateway TCP probe server was refused; keeping the old one.\n"},
+    };
+    for (size_t i = 0; i < sizeof(servers) / sizeof(*servers); ++i) {
+        json_object *value = section(network, servers[i].name);
+        if (!section_equal(network, running, servers[i].name) &&
+            fastp2p_client_set_network_option(client, servers[i].name,
+                value ? json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN) : NULL))
+            fputs(servers[i].refused, stderr);
+    }
     int mapping = json_object_get_boolean(section(network, "AutoPortMapping"));
     if (mapping != json_object_get_boolean(section(running, "AutoPortMapping")))
-        fp_client_set_auto_port_mapping(client, mapping);
+        fastp2p_client_set_network_option(client, "AutoPortMapping", mapping ? "true" : "false");
 }
 static int update_metadata(json_object *root, uint64_t revision, const char *hash, int pending) {
     json_object *meta = metadata(root);
@@ -205,7 +214,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         snprintf(note, sizeof(note), "config: push received revision=%llu bytes=%llu",
                  (unsigned long long)revision, (unsigned long long)strlen(fields));
         fprintf(stderr, "%s\n", note);
-        fp_client_event(client, note);
+        log_event(client, note);
     }
     if(!sync_state.path[0]||!sync_state.active||sync_state.reload||strlen(fields)>65536) {
         char note[192];
@@ -215,11 +224,11 @@ static int receive(const char *fields,uint64_t revision,void *user) {
                  sync_state.reload ? "reload pending" : "payload too large",
                  (unsigned long long)revision);
         fprintf(stderr, "%s\n", note);
-        fp_client_event(client, note);
+        log_event(client, note);
         return FASTP2P_ESTATE;
     }
     json_object *patch=json_tokener_parse(fields),*current=fastp2p_profile_read(sync_state.path),*next=NULL;
-    fp_rule_update *rules = NULL;
+    fastp2p_rule_update *rules = NULL;
     char *text = NULL;
     int result=FASTP2P_EINVAL;char hash[65];digest(fields,hash);
     json_object *forbidden=NULL;
@@ -251,7 +260,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
                  "config: push ignored (identical to running state) revision=%llu",
                  (unsigned long long)revision);
         fprintf(stderr, "%s\n", note);
-        fp_client_event(client, note);
+        log_event(client, note);
         log_applied(client, revision, text_len, 1, next);
         result=0;
         goto done;
@@ -267,14 +276,14 @@ static int receive(const char *fields,uint64_t revision,void *user) {
     int rules_changed = !section_equal(next, sync_state.active, "apps") ||
                         !section_equal(next, sync_state.active, "socks5");
     if (hot) {
-        result = fp_config_validate_json(text);
+        result = fastp2p_config_validate(text);
         log_validate(client, revision, result);
         if (result) {
             fprintf(stderr, "Gateway configuration validation failed (%d).\n", result);
             goto done;
         }
         if (rules_changed) {
-            result = fp_client_rules_prepare(client, text, &rules);
+            result = fastp2p_client_rules_prepare(client, text, &rules);
             if (result) {
                 fprintf(stderr, "Gateway rules could not be prepared (%d); keeping current rules.\n", result);
                 goto done;
@@ -288,18 +297,18 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         }
         apply_runtime_knobs(client, next, sync_state.active);
         if (rules) {
-            fp_client_rules_commit(rules);
+            fastp2p_client_rules_commit(rules);
             rules = NULL;
         }
         if (sdwan_changed) {
             if (has_sdwan) {
-                char detail[96] = "";
-                if (fp_client_sdwan_reconfigure(client, next_sdwan, detail, sizeof(detail))) {
+                if (fastp2p_client_set_mesh(client,
+                        json_object_to_json_string_ext(next_sdwan, JSON_C_TO_STRING_PLAIN))) {
                     fprintf(stderr, "Gateway SD-WAN section was refused; reloading the instance instead.\n");
                     goto reload;
                 }
             } else if (cur_has_sdwan) {
-                fp_client_sdwan_disable(client);
+                fastp2p_client_set_mesh(client, NULL);
             }
             if (json_object_is_type(section(next, "account"), json_type_object))
                 drop_former_peers(client, cur_sdwan, next_sdwan);
@@ -315,7 +324,7 @@ static int receive(const char *fields,uint64_t revision,void *user) {
         goto done;
     }
 reload:
-    result=fp_config_validate_json(text);
+    result=fastp2p_config_validate(text);
     log_validate(client, revision, result);
     if(result) {fprintf(stderr,"Gateway configuration validation failed (%d).\n",result);goto done;}
     if (update_metadata(next, revision, hash, 1)) {result=FASTP2P_ENOMEM;goto done;}
@@ -329,13 +338,13 @@ reload:
     sync_state.rollback=json_object_get(current);sync_state.revision=revision;
     snprintf(sync_state.digest,sizeof(sync_state.digest),"%s",hash);
     sync_state.pending=sync_state.reload=1;sync_state.online=0;
-    sync_state.reload_at=op_monotonic_ns()+UINT64_C(200000000);
-    sync_state.deadline=op_monotonic_ns()+UINT64_C(25000000000);
+    sync_state.reload_at=local_clock_ns()+UINT64_C(200000000);
+    sync_state.deadline=local_clock_ns()+UINT64_C(25000000000);
     log_applied(client, revision, text_len, 0, next);
     result=1;
 done:
     free(text);
-    if (rules) fp_client_rules_abort(rules);
+    if (rules) fastp2p_client_rules_abort(rules);
     if(patch)json_object_put(patch);
     if(current)json_object_put(current);
     if(next)json_object_put(next);
@@ -354,8 +363,8 @@ const char *fp_config_sync_apply_apps(fastp2p_client *client, json_object *profi
         !section_equal(profile, sync_state.active, "socks5"))
         return "本地配置已被其他程序修改，请重新连接后再试";
     json_object_object_add(profile, "apps", json_object_get(apps));
-    fp_rule_update *rules = NULL;
-    int rc = fp_client_rules_prepare(client, json_object_to_json_string_ext(profile, JSON_C_TO_STRING_PLAIN), &rules);
+    fastp2p_rule_update *rules = NULL;
+    int rc = fastp2p_client_rules_prepare(client, json_object_to_json_string_ext(profile, JSON_C_TO_STRING_PLAIN), &rules);
     if (rc == FASTP2P_EIO)
         return "无法监听本机端口，请检查端口占用或权限";
     if (rc == FASTP2P_ELIMIT)
@@ -363,10 +372,10 @@ const char *fp_config_sync_apply_apps(fastp2p_client *client, json_object *profi
     if (rc)
         return "无法应用转发规则，请检查端口冲突、节点名和目标地址";
     if (save(sync_state.path, profile)) {
-        fp_client_rules_abort(rules);
+        fastp2p_client_rules_abort(rules);
         return "无法保存配置，已保留原有规则";
     }
-    fp_client_rules_commit(rules);
+    fastp2p_client_rules_commit(rules);
     json_object_object_add(sync_state.active, "apps", json_object_get(apps));
     return NULL;
 }
@@ -426,7 +435,7 @@ int fp_config_sync_bind(fastp2p_client *client,const char *path,json_object *act
         if(!sync_state.rollback)sync_state.rollback=fastp2p_profile_read(sync_state.previous);
         sync_state.pending=1;sync_state.revision=integer(meta,"revision");
         snprintf(sync_state.digest,sizeof(sync_state.digest),"%s",string(meta,"digest"));
-        sync_state.deadline=op_monotonic_ns()+UINT64_C(25000000000);
+        sync_state.deadline=local_clock_ns()+UINT64_C(25000000000);
     }
     if(!client)return 0;
     if(!fastp2p_profile_writable(path)) {
@@ -464,7 +473,7 @@ void fp_config_sync_online(uint16_t public_port) {
     sync_state.rollback=NULL;
 }
 int fp_config_sync_tick(void) {
-    uint64_t now=op_monotonic_ns();
+    uint64_t now=local_clock_ns();
     if(sync_state.reload&&now>=sync_state.reload_at)return 1;
     if(sync_state.pending&&!sync_state.online&&now>=sync_state.deadline)return rollback();
     return 0;

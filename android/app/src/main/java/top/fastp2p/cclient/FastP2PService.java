@@ -318,8 +318,7 @@ public final class FastP2PService extends VpnService {
                 effectiveManaged = managedRejected ? saved.getJSONObject("fallback") : managedFields;
                 managedReloadAt = 0;
                 managedReady = false;
-                JSONObject nativeConfig = applyManaged(configurationBase, effectiveManaged)
-                        .put("UpdateDir", getCacheDir().getAbsolutePath());
+                JSONObject nativeConfig = applyManaged(configurationBase, effectiveManaged);
                 JSONObject sdwan = nativeConfig.optJSONObject("sdwan");
                 vpnPending = false;
                 sdwanStatus = "";

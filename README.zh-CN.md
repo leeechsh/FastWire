@@ -145,6 +145,6 @@ sudo fastpeer update
 
 FastPeer 的 C 网络核心源自 [FastP2P](https://github.com/windows0041/fastp2p)，其设计借鉴了 [OpenP2P](https://github.com/openp2p-cn/openp2p) 和 [EasyTier](https://github.com/EasyTier/EasyTier)。托盘和终端界面使用 Go 与 NSGo。项目使用 [MIT 许可证](LICENSE)。
 
-- [C SDK 头文件](include/fastp2p.h) · [最小嵌入示例](examples/embed.c) · [界面与本机控制接口](ui/README.md)
+- [C SDK 头文件](include/fastp2p.h) · [设备网络服务接口](include/fastp2p_service.h) · [最小嵌入示例](examples/embed.c) · [界面与本机控制接口](ui/README.md)
 - 宿主程序可通过 [IPv4 回调与网络状态接口](docs/ip-io.zh-CN.md)直接收发原始 IPv4 包，自行管理网络接入。
 - [构建、测试和打包工作流](.github/workflows/build.yml)使用 `fastpeer-vX.Y.Z` 发布标签，版本号与 `ui/VERSION`、`ui/nsgo.yaml` 保持一致。

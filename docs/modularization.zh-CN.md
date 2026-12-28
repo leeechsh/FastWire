@@ -193,7 +193,7 @@ P0 计划新增 `core/punch/include/fp_punch.h`、`scripts/test-punch-replay.c` 
 
 - **独立入口。** `core/punch/CMakeLists.txt` 可作为顶层工程或被 `add_subdirectory` 引用。独立构建只要求 C11、CMake 和测试工具。主工程入口会提前加载 [Dependencies.cmake](../cmake/Dependencies.cmake#L1-L28)，仅增加一个可选目标无法证明脱离完整依赖也能构建。
 - **同一份实现。** 建议使用 `fp_punch_obj` 对象库，开启位置无关代码和隐藏符号。由相同对象生成独立静态库 `fp_punch`，主工程在 SDK 和 CLI 核心共用的源清单中加入一次 `$<TARGET_OBJECTS:fp_punch_obj>`。两个调用目标分别添加私有头文件目录。不要同时把源文件和静态库重复链接。模块内不依赖产品宏。
-- **发布边界。** 内部符号用 `fp_punch_*`。保留 `fastp2p_*` ABI、[Linux 导出表](../src/fastp2p.map)、[Android 附加导出](../src/fastp2p-android.map)、[macOS 符号清单](../src/fastp2p.exports)、Windows 导出规则及 [SDK 打包清单](../scripts/sdk-metadata.py#L7-L17)。独立静态库初期只供开发使用，主包不新增运行时依赖。
+- **发布边界。** 内部符号用 `fp_punch_*`。保留 `fastp2p_*` ABI、[Linux 导出表](../src/fastp2p.map)、[macOS 符号清单](../src/fastp2p.exports)、Windows 导出规则及 [SDK 打包清单](../scripts/sdk-metadata.py#L7-L17)。独立静态库初期只供开发使用，主包不新增运行时依赖。
 - **测试落点。** [根目录的 /tests/ 被忽略](../.gitignore#L8)，且 [旧测试块](../CMakeLists.txt#L273) 依赖当前不存在的 `tests/test_api.c`。新测试放 `core/punch/tests/`，在子目录自行注册 CTest。现有 [direct-listener](../scripts/test-direct-listener.c#L3) 和 [flow-control](../scripts/test-flow-control.c#L3) 直接包含 `client.c`，保留它们做集成回归。新增模块单测只包含模块头文件。依赖完整客户端的 P0 测试另放在 `scripts/`，不让独立构建引入宿主依赖。给测试目标启用断言或用显式失败返回值。
 - **CI。** 在现有工作流增加不下载完整 C 依赖的单独构建任务。已有 macOS 任务运行 CTest，Windows 部分任务按可执行文件清单执行，需明确运行新测试并断言用例存在。交叉编译成功和目标机运行通过分开记录。
 

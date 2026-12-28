@@ -5,7 +5,7 @@
 #include <unistd.h>
 #include <signal.h>
 
-static fp_access *access_port;
+static fastp2p_access *access_port;
 static fastp2p_client *client;
 static uint8_t packet[FP_SDWAN_MTU];
 
@@ -22,7 +22,7 @@ static int local_socket(uint16_t port, int udp) {
 static fp_segment read_ip(void) {
     fp_segment out;
     for (int i = 0; i < 1500; ++i) {
-        fp_access_pump(access_port);
+        fastp2p_access_pump(access_port);
         int n = fp_ip_read(&client->ip_port, client->sdwan, packet);
         if (n > 0) {
             assert(!fp_segment_decode(&out, packet, (size_t)n));
@@ -45,7 +45,7 @@ static int inject(fp_segment seg) {
 static void receive_local(int fd, uint8_t *dst, size_t len) {
     size_t done = 0;
     for (int i = 0; i < 1000 && done < len; ++i) {
-        fp_access_pump(access_port);
+        fastp2p_access_pump(access_port);
         ssize_t n = recv(fd, dst + done, len - done, MSG_DONTWAIT);
         if (n > 0)
             done += (size_t)n;
@@ -67,11 +67,11 @@ static void take(int fd, const uint8_t *expect, size_t len) {
 }
 
 static void stream(bool socks, bool delayed) {
-    int fd = local_socket(fp_access_port(access_port, socks ? 0 : 1), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, socks ? 0 : 1), 0);
     uint8_t req[] = {5,1,0, 5,1,0,3,8,'c','l','i','e','n','t','-','b',0,80, 'a','b','c'};
     if (socks) {
         assert(send(fd, req, 1, 0) == 1);
-        fp_access_pump(access_port);
+        fastp2p_access_pump(access_port);
         assert(send(fd, req + 1, sizeof(req)-1, 0) == sizeof(req)-1);
     } else if (!delayed) {
         assert(send(fd, "abc", 3, 0) == 3);
@@ -127,7 +127,7 @@ static void stream(bool socks, bool delayed) {
 /* Lose an entire burst, then acknowledge just its first retransmission.
  * Later outstanding bytes must resume without waiting for another RTO. */
 static void lost_burst(void) {
-    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, 1), 0);
     fp_segment syn = read_ip();
     fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
                        .seq = 800, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
@@ -140,7 +140,7 @@ static void lost_burst(void) {
     for (unsigned i = 0; i < sizeof(payload); ++i)
         payload[i] = (uint8_t)i;
     assert(send(fd, payload, sizeof(payload), 0) == sizeof(payload));
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
     peer.window = 4096;
     assert(!inject(peer));
@@ -170,7 +170,7 @@ static void lost_burst(void) {
 /* The reverse path can deliver a later segment (including FIN) first.
  * Exercise wrap, ACK progress behind a gap, overlap and stale ACKs. */
 static void reordered(void) {
-    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, 1), 0);
     fp_segment syn = read_ip();
     fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
                        .seq = UINT32_MAX - 4, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
@@ -218,7 +218,7 @@ static void reordered(void) {
 }
 
 static void fast_retransmit(void) {
-    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, 1), 0);
     fp_segment syn = read_ip();
     fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
                        .seq = 900, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
@@ -254,7 +254,7 @@ static void fast_retransmit(void) {
 /* A full receive window delivered backwards, crossing the ring and the
  * sequence wrap. An off-sequence reset cannot discard the pending bytes. */
 static void reverse_window(void) {
-    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, 1), 0);
     fp_segment syn = read_ip();
     fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
                        .seq = UINT32_MAX - 8705, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
@@ -293,7 +293,7 @@ static void datagrams(void) {
     int fd[2];
     fp_segment out[2];
     for (int i = 0; i < 2; ++i) {
-        fd[i] = local_socket(fp_access_port(access_port, 2), 1);
+        fd[i] = local_socket(fastp2p_access_port(access_port, 2), 1);
         assert(send(fd[i], "hey", 3, 0) == 3);
         out[i] = read_ip();
         assert(out[i].udp && out[i].dport == 53 && out[i].length == 3);
@@ -308,7 +308,7 @@ static void datagrams(void) {
         take(fd[i], &b, 1);
         close(fd[i]);
     }
-    int control = local_socket(fp_access_port(access_port, 0), 0);
+    int control = local_socket(fastp2p_access_port(access_port, 0), 0);
     uint8_t req[] = {5,1,0, 5,3,0,1,0,0,0,0,0,0};
     assert(send(control, req, sizeof(req), 0) == sizeof(req));
     receive_local(control, packet, 12);
@@ -324,7 +324,7 @@ static void datagrams(void) {
     take(udp, msg, sizeof(msg));
     close(control);
     for (int i = 0; i < 20; ++i) {
-        fp_access_pump(access_port);
+        fastp2p_access_pump(access_port);
         op_sleep_ms(1);
     }
     assert(inject(peer));
@@ -379,7 +379,7 @@ static void inbound(op_socket listener) {
     assert(!inject(peer));
     peer.seq++;
     assert(read_ip().ack == peer.seq);
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     op_pollfd closing = {.fd = fd, .events = POLLIN};
     assert(op_poll(&closing, 1, 1000) > 0);
     assert(!recv(fd, packet, 1, 0));
@@ -403,10 +403,10 @@ static void inbound(op_socket listener) {
     assert(op_poll(&accepting, 1, 1000) > 0);
     fd = op_accept(listener, NULL, NULL);
     assert(fd >= 0);
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     strcpy(client->sdwan->peers[0].node, "client-c");
     assert(inject(peer));
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     closing = (op_pollfd){.fd = fd, .events = POLLIN};
     assert(op_poll(&closing, 1, 1000) > 0 && recv(fd, packet, 1, 0) == 0);
     strcpy(client->sdwan->peers[0].node, "client-b");
@@ -454,10 +454,10 @@ static void managed_services(fastp2p_config *cfg, json_object *j) {
     assert(fp_client_sdwan_config(client, j));
     json_object_object_add(peer, "Userspace", json_tokener_parse("[\"udp:*\",\"tcp:22\"]"));
     assert(!fp_client_sdwan_config(client, j));
-    fp_access_config rules = {0};
-    assert(!fp_access_add(&rules, FP_ACCESS_SOCKS, "1080"));
+    fastp2p_access_config rules = {0};
+    assert(!fastp2p_access_add(&rules, FASTP2P_ACCESS_SOCKS, "1080"));
     rules.rules[0].port = 0;
-    access_port = fp_access_open(client, &rules);
+    access_port = fastp2p_access_open(client, &rules);
     assert(access_port);
     client->running = 1;
     echo_request();
@@ -486,11 +486,11 @@ static void managed_services(fastp2p_config *cfg, json_object *j) {
     char detail[128] = {0};
     assert(!fp_client_sdwan_reconfigure(client, j, detail, sizeof(detail)));
     assert(inject(s));
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
     op_close(udp);
     fastp2p_client_destroy(client);
-    fp_access_close(access_port);
+    fastp2p_access_close(access_port);
 }
 
 static int reject_save(void *context) {
@@ -501,12 +501,12 @@ static int reject_save(void *context) {
 static void managed_forwards(void) {
     op_socket tmp = fp_access_listener(0, 0);
     assert(tmp >= 0);
-    fp_access_rule tcp = {.kind = FP_ACCESS_TCP, .port = socket_port(tmp), .target = 2222, .host = "client-b"};
+    fastp2p_access_rule tcp = {.kind = FASTP2P_ACCESS_TCP, .port = socket_port(tmp), .target = 2222, .host = "client-b"};
     op_close(tmp);
     int saves = 0;
-    assert(fp_access_change_forward(access_port, NULL, &tcp, reject_save, &saves) == -2);
-    assert(saves == 1 && !fp_access_listening(access_port, &tcp));
-    assert(!fp_access_change_forward(access_port, NULL, &tcp, NULL, NULL));
+    assert(fastp2p_access_change_forward(access_port, NULL, &tcp, reject_save, &saves) == -2);
+    assert(saves == 1 && !fastp2p_access_listening(access_port, &tcp));
+    assert(!fastp2p_access_change_forward(access_port, NULL, &tcp, NULL, NULL));
     int fd = local_socket(tcp.port, 0);
     fp_segment syn = read_ip();
     assert(syn.flags == FP_SYN && syn.dport == tcp.target);
@@ -514,18 +514,18 @@ static void managed_forwards(void) {
                        .seq = 42, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK, .window = 4096};
     assert(!inject(peer));
     assert(read_ip().flags == FP_ACK);
-    fp_access_rule udp = tcp, changed = tcp;
-    udp.kind = FP_ACCESS_UDP;
+    fastp2p_access_rule udp = tcp, changed = tcp;
+    udp.kind = FASTP2P_ACCESS_UDP;
     ++changed.target;
-    assert(!fp_access_change_forward(access_port, NULL, &udp, NULL, NULL));
-    assert(!fp_access_change_forward(access_port, &tcp, &tcp, NULL, NULL));
-    assert(fp_access_change_forward(access_port, &tcp, &changed, reject_save, &saves) == -2);
-    assert(saves == 2 && fp_access_listening(access_port, &tcp));
+    assert(!fastp2p_access_change_forward(access_port, NULL, &udp, NULL, NULL));
+    assert(!fastp2p_access_change_forward(access_port, &tcp, &tcp, NULL, NULL));
+    assert(fastp2p_access_change_forward(access_port, &tcp, &changed, reject_save, &saves) == -2);
+    assert(saves == 2 && fastp2p_access_listening(access_port, &tcp));
     int dg = local_socket(udp.port, 1);
     assert(send(dg, "udp", 3, 0) == 3);
     fp_segment msg = read_ip();
     assert(msg.udp && msg.dport == udp.target);
-    assert(!fp_access_change_forward(access_port, &udp, NULL, NULL, NULL));
+    assert(!fastp2p_access_change_forward(access_port, &udp, NULL, NULL, NULL));
     fp_segment reply = {.udp = true, .src = msg.dst, .dst = msg.src, .sport = msg.dport,
                         .dport = msg.sport, .data = (const uint8_t *)"old", .length = 3};
     assert(inject(reply));
@@ -533,13 +533,13 @@ static void managed_forwards(void) {
     assert(send(fd, "ok", 2, 0) == 2);
     fp_segment data = read_ip();
     assert(data.sport == syn.sport && data.seq == syn.seq + 1 && data.length == 2);
-    assert(!fp_access_change_forward(access_port, &tcp, &changed, NULL, NULL));
+    assert(!fastp2p_access_change_forward(access_port, &tcp, &changed, NULL, NULL));
     assert(recv(fd, packet, 1, 0) == 0);
     close(fd);
     fd = local_socket(tcp.port, 0);
     assert(read_ip().dport == changed.target);
-    assert(!fp_access_change_forward(access_port, &changed, NULL, NULL, NULL));
-    assert(!fp_access_listening(access_port, &changed));
+    assert(!fastp2p_access_change_forward(access_port, &changed, NULL, NULL, NULL));
+    assert(!fastp2p_access_listening(access_port, &changed));
     assert(recv(fd, packet, 1, 0) == 0);
     close(fd);
 }
@@ -553,24 +553,24 @@ int main(void) {
         "{\"Subnet\":\"10.0.0.0/24\",\"Address\":\"10.0.0.1\","
         "\"Peers\":[{\"Node\":\"client-b\",\"Address\":\"10.0.0.2\",\"Routes\":[\"192.168.1.0/24\"]}]}");
     assert(j && !fp_client_sdwan_config(client, j));
-    fp_access_config rules = {0};
-    assert(fp_access_add(&rules, FP_ACCESS_SOCKS, "80"));
-    assert(fp_access_add(&rules, FP_ACCESS_TCP, "8080::80"));
-    assert(fp_access_add(&rules, FP_ACCESS_UDP, "9000:client-b:65536"));
-    assert(!fp_access_add(&rules, FP_ACCESS_SOCKS, "1080"));
-    assert(fp_access_add(&rules, FP_ACCESS_TCP, "1080:client-b:80"));
-    assert(!fp_access_add(&rules, FP_ACCESS_TCP, "8080:10.0.0.2:80"));
-    assert(!fp_access_add(&rules, FP_ACCESS_UDP, "8080:client-b:53"));
+    fastp2p_access_config rules = {0};
+    assert(fastp2p_access_add(&rules, FASTP2P_ACCESS_SOCKS, "80"));
+    assert(fastp2p_access_add(&rules, FASTP2P_ACCESS_TCP, "8080::80"));
+    assert(fastp2p_access_add(&rules, FASTP2P_ACCESS_UDP, "9000:client-b:65536"));
+    assert(!fastp2p_access_add(&rules, FASTP2P_ACCESS_SOCKS, "1080"));
+    assert(fastp2p_access_add(&rules, FASTP2P_ACCESS_TCP, "1080:client-b:80"));
+    assert(!fastp2p_access_add(&rules, FASTP2P_ACCESS_TCP, "8080:10.0.0.2:80"));
+    assert(!fastp2p_access_add(&rules, FASTP2P_ACCESS_UDP, "8080:client-b:53"));
     op_socket listener = fp_access_listener(0, 0);
     assert(listener >= 0);
     char spec[64];
     snprintf(spec, sizeof(spec), "client-b:%u", socket_port(listener));
-    assert(fp_access_allow(&rules, false, "client-b:1080"));
-    assert(!fp_access_allow(&rules, false, spec));
-    assert(fp_access_allow(&rules, false, spec));
+    assert(fastp2p_access_allow(&rules, false, "client-b:1080"));
+    assert(!fastp2p_access_allow(&rules, false, spec));
+    assert(fastp2p_access_allow(&rules, false, spec));
     for (unsigned i=0;i<rules.count;++i)
         rules.rules[i].port = 0;
-    access_port = fp_access_open(client, &rules);
+    access_port = fastp2p_access_open(client, &rules);
     assert(access_port);
     client->running = 1;
     fp_client_set_auto_port_mapping(client, 1);
@@ -579,7 +579,7 @@ int main(void) {
     fp_access_target t;
     assert(fp_access_lookup(client, "192.168.1.2", &t));
     assert(fp_access_lookup(client, "10.0.0.1", &t));
-    int fd = local_socket(fp_access_port(access_port, 0), 0);
+    int fd = local_socket(fastp2p_access_port(access_port, 0), 0);
     uint8_t unknown[] = {5,1,0,5,1,0,1,10,0,0,3,0,80};
     assert(send(fd, unknown, sizeof(unknown), 0) == sizeof(unknown));
     take(fd, (uint8_t[]){5,0,5,2,0,1,0,0,0,0,0,0}, 12);
@@ -594,17 +594,17 @@ int main(void) {
     reverse_window();
     datagrams();
     inbound(listener);
-    fd = local_socket(fp_access_port(access_port, 1), 0);
+    fd = local_socket(fastp2p_access_port(access_port, 1), 0);
     fp_segment s = read_ip();
     assert(s.flags == FP_SYN);
     packet[22] ^= 1;
     assert(fp_segment_decode(&s, packet, 44));
     strcpy(client->sdwan->peers[0].node, "changed");
-    fp_access_pump(access_port);
+    fastp2p_access_pump(access_port);
     assert(recv(fd, packet, 1, 0) <= 0);
     close(fd);
     fastp2p_client_destroy(client);
-    fp_access_close(access_port);
+    fastp2p_access_close(access_port);
     managed_services(&cfg, j);
     json_object_put(j);
     return 0;

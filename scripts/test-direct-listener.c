@@ -1278,10 +1278,89 @@ static void test_gateway_stream_recovery(void) {
     free(c);
 }
 
+/* The gateway asks for a release check; the program answers through its handler. */
+static struct { int begun, result, cancelled; const char *failure; } update;
+static int update_enabled(void *user) { return user == &update; }
+static int update_begin(const char *request, void *user) {
+    json_object *j = json_tokener_parse(request);
+    assert(user == &update && op_integer(j, "upgradeId") == 7 && !strcmp(op_string(j, "tag"), "v2"));
+    json_object_put(j);
+    ++update.begun;
+    return update.result;
+}
+static int update_poll(const char **failure, void *user) {
+    assert(user == &update);
+    *failure = update.failure;
+    return update.result;
+}
+static void update_cancel(void *user) { assert(user == &update); ++update.cancelled; }
+static void expect_report(fastp2p_client *c, const char *state, const char *reason) {
+    uint8_t *body = NULL;
+    uint16_t main, sub;
+    size_t len;
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1 && main == 6 && sub == 10);
+    json_object *j = op_json(body, len);
+    assert(op_integer(j, "upgradeId") == 7 && !strcmp(op_string(j, "state"), state));
+    assert(!strcmp(op_string(j, "reason"), reason));
+    json_object_put(j);
+    free(body);
+    assert(!op_buffer_size(&c->ws_tx));
+}
+static void test_update_handler(void) {
+    static const char order[] = "{\"source\":\"github\",\"tag\":\"v2\",\"upgradeId\":7}";
+    const uint8_t *data = (const uint8_t *)order;
+    fastp2p_update_handler handler = {.struct_size = sizeof(handler), .release_tag = "v1", .asset = "a",
+        .enabled = update_enabled, .begin = update_begin, .poll = update_poll};
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c && fastp2p_client_set_update_handler(c, &handler, &update) == FASTP2P_EINVAL);
+    handler.cancel = update_cancel;
+    c->running = c->login_ok = c->report_ok = c->ws_connected = 1;
+    c->ws = (CURL *)c; /* queue frames only */
+    control_message(c, 3, 18, data, strlen(order));
+    assert(!op_buffer_size(&c->ws_tx)); /* no handler, no answer */
+    assert(fastp2p_client_set_update_handler(c, &handler, &update) == FASTP2P_ESTATE);
+    c->running = 0;
+    assert(!fastp2p_client_set_update_handler(c, &handler, &update));
+    c->running = 1;
+    update.result = -1;
+    control_message(c, 3, 18, data, strlen(order));
+    assert(update.begun == 1 && !c->updating);
+    expect_report(c, "failed", "policy");
+    update.result = FASTP2P_UPDATE_RUNNING;
+    control_message(c, 3, 18, data, strlen(order));
+    assert(update.begun == 2 && c->updating);
+    expect_report(c, "downloading", "");
+    tick_update(c);
+    assert(c->updating && !op_buffer_size(&c->ws_tx));
+    control_message(c, 3, 18, data, strlen(order));
+    assert(update.begun == 2);
+    expect_report(c, "failed", "busy");
+    update.result = FASTP2P_UPDATE_RESTART;
+    update.failure = "verify";
+    tick_update(c);
+    assert(!c->updating && !c->upgrade_stop_at);
+    expect_report(c, "failed", "verify");
+    control_message(c, 3, 18, data, strlen(order));
+    assert(update.begun == 2); /* once a minute */
+    expect_report(c, "failed", "busy");
+    update.failure = NULL;
+    for (int supervised = 0; supervised < 2; ++supervised) {
+        c->updating = 1;
+        c->upgrade_stop_at = 0;
+        update.result = supervised ? FASTP2P_UPDATE_SUPERVISED : FASTP2P_UPDATE_RESTART;
+        tick_update(c);
+        expect_report(c, "installing", "");
+        assert(!c->updating && !c->upgrade_stop_at == supervised);
+    }
+    assert(!update.cancelled);
+    op_buffer_clear(&c->ws_tx);
+    free(c);
+}
+
 /* Reproduce the tray's local control snapshot with no relay grant. */
 static int snapshot_presence(fastp2p_client *c) {
     json_object *status = json_object_new_object();
-    fp_ui_add_network_status(c, status);
+    report_network(c, status);
     json_object *peer = json_object_array_get_idx(op_get(status, "peers"), 0);
     assert(peer && !strcmp(op_string(peer, "name"), "FastRemote"));
     json_object *online = op_get(peer, "gatewayOnline");
@@ -1367,6 +1446,7 @@ static void test_peer_presence(void) {
 
 int main(void) {
     test_peer_presence();
+    test_update_handler();
     test_gateway_stream_recovery();
     test_direct_recovery();
     test_filtered_egress_and_path_preference();

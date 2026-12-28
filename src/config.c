@@ -1,5 +1,4 @@
 #include "fastp2p.h"
-#include "update.h"
 #include "config_internal.h"
 #include "wire.h"
 #ifdef FASTP2P_BUILTIN_TRUST
@@ -209,10 +208,6 @@ static int create_json(const char *text, const char *token_text, const char *ca,
     if (!rv) rv = fp_client_stun_config(*out, op_get(network, "UDPSTUNServers"));
     if (!rv) rv = fp_client_tcp_level_config(*out, op_get(network, "TCPNatProbe"));
     if (!rv && validate) fp_client_validation_mode(*out);
-#ifdef __ANDROID__
-    const char *update_dir = op_string(root, "UpdateDir");
-    if (*update_dir && !validate) fp_update_set_dir(update_dir);
-#endif
     const char *device = op_string(network, "DeviceID");
     if (!rv && *device && (!cfg.node || !*cfg.node))
         rv = fastp2p_client_set_identity(*out, device);
@@ -345,7 +340,7 @@ int fastp2p_client_create_json(const char *text,const char *token,const char *ca
 int fp_config_create_validation_client(const char *text, const char *token_override, fastp2p_client **out) {
     return create_json(text, token_override, NULL, NULL, NULL, out, 1);
 }
-int fp_config_validate_json(const char *text) {
+int fastp2p_config_validate(const char *text) {
     fastp2p_client *client = NULL;
     int result = fp_config_create_validation_client(text, NULL, &client);
     if (client)

@@ -3,13 +3,11 @@
 #include "install.h"
 #include "ui_control.h"
 #include "config_sync.h"
-#include "config_internal.h"
 #include "notices.h"
 #include "update.h"
 #include "github_update.h"
-#include "platform.h"
-#include "sdwan.h"
-#include "app_access.h"
+#include "local_io.h"
+#include "fastp2p_service.h"
 #include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
@@ -34,7 +32,7 @@ static int config_start_failed;
 #ifndef _WIN32
 static uint64_t trial_deadline;
 static int trial_expired(void) {
-    return fp_update_in_trial() && op_monotonic_ns() >= trial_deadline;
+    return fp_update_in_trial() && local_clock_ns() >= trial_deadline;
 }
 #endif
 static uint64_t cleanup_online_since, cleanup_next;
@@ -80,7 +78,7 @@ static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
         if (managed_ui) fp_ui_login_result(0);
         was_online = 1;
         fp_config_sync_online(fastp2p_client_public_port(c));
-        cleanup_online_since=op_monotonic_ns();cleanup_next=0;
+        cleanup_online_since=local_clock_ns();cleanup_next=0;
     } else if(e->type==FASTP2P_EVENT_STATE) {
         cleanup_online_since=cleanup_next=0;
     }
@@ -94,6 +92,10 @@ static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
     puts(json_object_to_json_string_ext(j, JSON_C_TO_STRING_PLAIN));
     fflush(stdout);
     json_object_put(j);
+}
+static void config_note(fastp2p_client *c, const char *message) {
+    fastp2p_event e = {sizeof(e), FASTP2P_EVENT_TUNNEL, fastp2p_client_state(c), 0, 0, message};
+    event(c, &e, NULL);
 }
 static json_object *field(json_object *j, const char *name) {
     json_object *v = NULL;
@@ -193,7 +195,7 @@ static int client_main(int argc, char **argv) {
     }
 #endif
     if (argc == 2 && !strcmp(argv[1], "--check-sdwan")) {
-        const char *error = fp_sdwan_check();
+        const char *error = fastp2p_mesh_check();
         if (error) {
             fprintf(stderr, "%s\n", error);
             return 1;
@@ -245,8 +247,8 @@ static int client_main(int argc, char **argv) {
     const char *identity_file = NULL;
     int explicit_node = 0;
     int background = 0, verify_start = 0, no_tun = 0;
-    fp_access_config access_config = {0};
-    fp_access *access = NULL;
+    fastp2p_access_config access_config = {0};
+    fastp2p_access *access = NULL;
     char default_profile[4096];
     uint64_t port = 0, public_port = 0, run_seconds = 0;
     static const struct option options[] = {{"config", required_argument, 0, 'c'},
@@ -273,14 +275,14 @@ static int client_main(int argc, char **argv) {
         switch (opt) {
         case 'T': no_tun = 1; break;
         case 'I': case 'J':
-            if (fp_access_allow(&access_config, opt == 'J', optarg)) {
+            if (fastp2p_access_allow(&access_config, opt == 'J', optarg)) {
                 fputs("Invalid or duplicate permission. Use --allow-tcp or --allow-udp NODE:PORT.\n", stderr);
                 return 2;
             }
             break;
         case 'S': case 'F': case 'U':
-            if (fp_access_add(&access_config, opt == 'S' ? FP_ACCESS_SOCKS :
-                              opt == 'F' ? FP_ACCESS_TCP : FP_ACCESS_UDP, optarg)) {
+            if (fastp2p_access_add(&access_config, opt == 'S' ? FASTP2P_ACCESS_SOCKS :
+                              opt == 'F' ? FASTP2P_ACCESS_TCP : FASTP2P_ACCESS_UDP, optarg)) {
                 fputs("Invalid or duplicate loopback rule. Use ports 1024-65535 and PORT:PEER:PORT for forwarding.\n", stderr);
                 return 2;
             }
@@ -335,12 +337,12 @@ static int client_main(int argc, char **argv) {
     if (managed_port) {
         char spec[6];
         snprintf(spec, sizeof(spec), "%u", (unsigned)managed_port);
-        if (fp_access_add(&access_config, FP_ACCESS_SOCKS, spec))
+        if (fastp2p_access_add(&access_config, FASTP2P_ACCESS_SOCKS, spec))
             return 2;
         no_tun = 1;
     }
     if (no_tun && !access_config.count && !access_config.inbound_count &&
-        fp_access_add(&access_config, FP_ACCESS_SOCKS, "1080"))
+        fastp2p_access_add(&access_config, FASTP2P_ACCESS_SOCKS, "1080"))
         return 2;
     if (optind != argc) {
         usage();
@@ -413,6 +415,9 @@ static int client_main(int argc, char **argv) {
         json_object_put(root);
         return 2;
     }
+    fp_github_attach(client);
+    fastp2p_client_set_peer_presence(client, 1);
+    fastp2p_client_set_gateway_retry(client, managed_ui);
     fp_config_sync_bind(client,managed_config?config_file:NULL,root);
     fastp2p_client_set_config_path(client,managed_config?config_file:NULL);
     int restart_requested = 0;
@@ -439,7 +444,7 @@ static int client_main(int argc, char **argv) {
     }
     signal(SIGTERM, signal_stop);
     if (no_tun && !fastp2p_runtime_stopping()) {
-        access = fp_access_open(client, &access_config);
+        access = fastp2p_access_open(client, &access_config);
         if (!access) {
             if (managed_ui)
                 fp_ui_access_failed();
@@ -454,13 +459,13 @@ static int client_main(int argc, char **argv) {
                     access_config.inbound[i].udp ? "UDP" : "TCP",
                     (unsigned)access_config.inbound[i].port, access_config.inbound[i].peer);
         for (unsigned i = 0; i < access_config.count; ++i) {
-            const fp_access_rule *rule = &access_config.rules[i];
+            const fastp2p_access_rule *rule = &access_config.rules[i];
             fprintf(stderr, "no-TUN %s listening on 127.0.0.1:%u\n",
-                    rule->kind == FP_ACCESS_SOCKS ? "SOCKS5" :
-                    rule->kind == FP_ACCESS_TCP ? "TCP" : "UDP", (unsigned)rule->port);
+                    rule->kind == FASTP2P_ACCESS_SOCKS ? "SOCKS5" :
+                    rule->kind == FASTP2P_ACCESS_TCP ? "TCP" : "UDP", (unsigned)rule->port);
         }
     }
-    rv = fastp2p_runtime_stopping() ? 0 : fp_client_start(client, managed_ui);
+    rv = fastp2p_runtime_stopping() ? 0 : fastp2p_client_start(client);
     if (rv && !fastp2p_runtime_stopping())
         config_start_failed = 1;
     if (rv || fastp2p_runtime_stopping())
@@ -480,7 +485,7 @@ static int client_main(int argc, char **argv) {
 #ifndef _WIN32
         if (trial_expired()) { rv = FASTP2P_EIO; break; }
 #endif
-        fp_access_pump(access);
+        fastp2p_access_pump(access);
         rv = fastp2p_client_step(client, 10);
         if (!persisted_node[0] && fastp2p_client_state(client) == FASTP2P_ONLINE) {
             const char *assigned = fastp2p_client_node(client);
@@ -498,7 +503,7 @@ static int client_main(int argc, char **argv) {
         if (verify_start && was_online)
             break;
         fastp2p_runtime_tick();
-        uint64_t now=op_monotonic_ns();
+        uint64_t now=local_clock_ns();
         if(!verify_start && cleanup_online_since && now-cleanup_online_since>=UINT64_C(5000000000) && now>=cleanup_next){
             fp_update_cleanup();cleanup_next=now+UINT64_C(5000000000);
         }
@@ -514,7 +519,7 @@ done:
     fastp2p_client_destroy(client);
     if (managed_ui)
         fp_ui_set_access(NULL);
-    fp_access_close(access);
+    fastp2p_access_close(access);
     fp_update_set_profile(NULL);
     if (rv == FP_CONFIG_RELOAD && fastp2p_runtime_stopping())
         rv = 0;
@@ -656,13 +661,14 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--check-update-profile")) {
         json_object *root = fastp2p_profile_read(argv[2]);
         if (!root) return 1;
-        int invalid = fp_config_validate_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
+        int invalid = fastp2p_config_validate(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
         json_object_put(root);
         if (invalid) return 1;
         puts(*fp_release_tag() ? fp_release_tag() : "development");
         return 0;
     }
     fastp2p_console_prepare(argc, argv);
+    fp_config_sync_set_log(config_note);
 #if !defined(_WIN32)
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--no-service"))) {
         char token[17];
@@ -711,7 +717,7 @@ int main(int argc, char **argv) {
     if (argc == 1 || (argc > 1 && (!strcmp(argv[1], "run") || !strcmp(argv[1], "control") ||
         !strcmp(argv[1], "--config") || !strcmp(argv[1], "-c") || !strcmp(argv[1], "--background")))) {
         if (fp_update_begin_startup()) return fp_update_restore(argv) ? 1 : 0;
-        if (fp_update_in_trial()) trial_deadline = op_monotonic_ns() + UINT64_C(90000000000);
+        if (fp_update_in_trial()) trial_deadline = local_clock_ns() + UINT64_C(90000000000);
     }
     int rc = service_or_client(argc, argv);
     if (rc && !interrupted && fp_update_in_trial()) return fp_update_restore(argv) ? 1 : 0;
