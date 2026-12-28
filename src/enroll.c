@@ -1,4 +1,4 @@
-#include "fp_enroll.h"
+#include "enroll.h"
 #include "fastp2p_service.h"
 #include "wire.h"
 #include <openssl/rand.h>
@@ -118,17 +118,4 @@ bool fp_enroll_claim(EVP_PKEY *key, const uint8_t nonce[32], uint64_t node,
     size_t n = 32;
     return key && EVP_PKEY_get_raw_public_key(key, proof, &n) == 1 && n == 32 &&
            fp_enroll_sign(key, msg, sizeof(msg), proof + 32);
-}
-
-/* The control channel authenticates the issuer. The site verifies its signature. */
-bool fp_ticket_matches(EVP_PKEY *key, const uint8_t *b, size_t size, const char *node,
-                       const char *url) {
-    uint8_t pub[32], digest[32];
-    size_t n = sizeof(pub);
-    return key && b && node && url && size >= 143 && size <= FP_TICKET_MAX &&
-           !memcmp(b, "FPT2", 4) && b[76] && b[78] <= 32 &&
-           size == 143u + b[76] + b[77] + 8u * b[78] &&
-           strlen(node) == b[77] && !memcmp(b + 79 + b[76], node, b[77]) &&
-           EVP_PKEY_get_raw_public_key(key, pub, &n) == 1 && n == 32 && !memcmp(pub, b + 12, n) &&
-           SHA256((const uint8_t *)url, strlen(url), digest) && !memcmp(digest, b + 44, 32);
 }

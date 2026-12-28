@@ -96,27 +96,22 @@ int main(void) {
 
     io.packet[15] = 2;
     io.packet[19] = 1;
-    tunnel *t = &c->tunnels[0];
-    strcpy(t->peer, "client-x");
-    sdwan_receive(c, t, NULL, io.packet, 20);
-    assert(!io.writes && s->drop_route == 3);
-    strcpy(t->peer, "client-b");
+    /* What the members send comes checked, see test_mesh_packets.c. */
     io.reject = 1;
-    sdwan_receive(c, t, NULL, io.packet, 20);
-    assert(io.writes == 1 && s->rx_from_peer == 1 && !s->rx_packets && s->drop_link == 5);
+    mesh_deliver(c, io.packet, 20);
+    assert(io.writes == 1 && !s->rx_packets && s->drop_link == 5);
     io.reject = 0;
-    sdwan_receive(c, t, NULL, io.packet, 20);
+    mesh_deliver(c, io.packet, 20);
     assert(io.writes == 2 && s->rx_packets == 1 && !s->rx_to_tun);
     assert(!s->route_heal_at && !s->dns_applied);
 
-    /* Replace topology without carrying old packets into the new network. */
-    assert(mesh_buffer(c, 0, io.packet, 20, mono()));
+    /* A faulty configuration leaves the old one. */
     json_object *bad = json_object_new_object();
     assert(fp_client_sdwan_reconfigure(c, bad, NULL, 0) == FASTP2P_EINVAL);
-    assert(c->sdwan == s && s->backlog.count == 1 && ip_ready(c));
+    assert(c->sdwan == s && ip_ready(c));
     json_object_put(bad);
     assert(!fp_client_sdwan_reconfigure(c, config, NULL, 0));
-    assert(ip_ready(c) && !fp_sdwan_active(c->sdwan) && !c->sdwan->backlog.count);
+    assert(ip_ready(c) && c->sdwan != s && !fp_sdwan_active(c->sdwan));
     unsigned reads = io.reads;
     fp_client_sdwan_disable(c);
     tick_sdwan(c);

@@ -4,14 +4,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "../peer/fp_route_stats.h"
 
 #define FP_SDWAN_MTU 1280
 #define FP_SDWAN_LOCAL (-1)
 #define FP_SDWAN_NO_ROUTE (-2)
 #define FP_SDWAN_MAX_PEERS 32
 #define FP_SDWAN_MAX_ROUTES 128
-#define FP_NET_QUEUE_LIMIT 64
 
 typedef struct {
     uint32_t network;
@@ -58,33 +56,5 @@ fp_net_result fp_net_inspect(fp_net_table *, unsigned peers, fp_net_origin,
 int fp_net_hop(int owner, bool central, int center);
 /* Only for inspected, authenticated native packets. */
 bool fp_net_forward(const fp_net_packet *, bool hub, uint8_t *packet, size_t length);
-
-/* Native is the permitted fallback. A fresh direct proof takes priority
- * over authorized node and site candidates. No path grants are minted here. */
-fp_route_kind fp_net_choose(fp_route_kind native, bool direct_verified, bool node, bool site);
-bool fp_net_wait(fp_route_kind choice, bool direct_verified, bool pending_grant);
-
-typedef struct {
-    uint64_t expires;
-    unsigned owner, length;
-    uint8_t data[FP_SDWAN_MTU];
-} fp_net_pending;
-typedef struct {
-    fp_net_pending items[FP_NET_QUEUE_LIMIT];
-    unsigned count;
-} fp_net_queue;
-
-/* Monotonic nanoseconds. The retry callback must not mutate the queue or
- * retain a packet. WAIT keeps it unchanged, FAILED means a send was attempted
- * and its transport already accounted for the drop. */
-typedef enum { FP_NET_WAIT, FP_NET_SENT, FP_NET_FAILED, FP_NET_REJECT } fp_net_retry;
-typedef fp_net_retry (*fp_net_send_fn)(void *, unsigned, uint8_t *, unsigned, uint64_t);
-typedef struct { unsigned sent, rejected, failed; } fp_net_batch;
-
-bool fp_net_enqueue(fp_net_queue *, unsigned peers, unsigned owner, const uint8_t *,
-                    size_t length, uint64_t now, uint64_t opening_until);
-fp_net_batch fp_net_flush(fp_net_queue *, fp_net_table *, unsigned peers, uint64_t now,
-                          fp_net_send_fn, void *user);
-unsigned fp_net_clear(fp_net_queue *);
 
 #endif

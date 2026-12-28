@@ -43,11 +43,11 @@ target_link_libraries(my-app PRIVATE fastp2p_engine)
 | 路径 | 内容 |
 | --- | --- |
 | `include/` | 公开接口 |
-| `src/` | 打洞、隧道、会话、转发、虚拟网卡 |
-| `core/` | 路径选择、对端状态、中继 |
+| `src/` | 打洞、连接、会话、转发、虚拟组网 |
+| `core/` | 路径选择、路由表、流量统计 |
 | `common/` | 应用和引擎共用的小工具、网关预设 |
 | `tests/`、`core/*/tests/` | 测试 |
-| `docs/` | 设计说明和部署指南。源码行号对应写作时的版本 |
+| `docs/` | 设计说明：[会话中继](docs/site-relay.zh-CN.md)、[端口转发](docs/forward.zh-CN.md)、[虚拟组网](docs/mesh.zh-CN.md)、[自己收发 IP 包](docs/ip-io.zh-CN.md)等 |
 
 ## 发布
 

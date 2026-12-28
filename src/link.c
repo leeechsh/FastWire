@@ -318,9 +318,11 @@ void fp_link_recover(fp_link *l, bool recovering, uint64_t silent, uint64_t now)
     EACH(l->services, i)
         PART(l, i, recover, recovering, silent, now);
 }
-void fp_link_service(fp_link *l, fastp2p_path_kind path, uint32_t route, uint64_t now) {
+void fp_link_moved(fp_link *l, fastp2p_path_kind path, uint32_t route) {
     l->path = path;
     l->route = route;
+}
+void fp_link_service(fp_link *l, uint64_t now) {
     EACH(l->services, i)
         PART(l, i, service, now);
     /* It closes the stream, but never from inside. */

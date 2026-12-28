@@ -6,7 +6,6 @@
 #include <stddef.h>
 #include "platform.h"
 #include "../core/peer/fp_route_stats.h"
-#include "../core/relay/fp_node.h"
 
 #include "../core/network/fp_network.h"
 
@@ -29,7 +28,6 @@ typedef struct {
         unsigned char udp;
     } services[FP_USERSPACE_SERVICES];
     unsigned service_count;
-    int app_index;
     uint32_t observed_pub_v4;
     uint32_t lan_ips[FP_SDWAN_PEER_LAN_MAX];
     unsigned lan_ip_count;
@@ -39,21 +37,12 @@ typedef struct {
     unsigned char lookup_inflight;
     unsigned char reprobe_requested;
     uint64_t lookup_at, presence_at;
-    fp_route_stats traffic;
-    /* Last queued gateway sample. No tunnel handles or JSON retained. */
+    /* What the gateway was told last. */
     struct {
         fp_route_bytes bytes[FP_ROUTE_COUNT];
-        uint64_t switches, failure, created;
-        const char *site, *node, *transport;
-        int kind, family, relay;
-        char name[32];
+        uint64_t switches, failure;
+        const char *state;
     } reported;
-    uint64_t failure_at;
-    const char *last_failure; /* allowlisted category, never a raw error */
-    fp_node_demand demand;
-    uint64_t retry_after, last_timeout;
-    uint64_t punch_started, traffic_until, tcp_retry_after, spray_retry_after;
-    unsigned timeout_streak;
 } fp_sdwan_peer;
 
 typedef struct {
@@ -107,7 +96,6 @@ typedef struct {
     uint32_t route_tested_peer_pub[FP_SDWAN_MAX_ROUTES];
     uint32_t route_tested_target_ip[FP_SDWAN_MAX_ROUTES];
     uint16_t route_tested_port[FP_SDWAN_MAX_ROUTES];
-    fp_net_queue backlog;
     fp_net_table table;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;

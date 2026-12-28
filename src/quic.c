@@ -345,10 +345,9 @@ static int receive_datagram(ngtcp2_conn *conn, uint32_t flags, const uint8_t *da
     (void)conn;
     if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || !datalen || datalen > OPQ_DGRAM_MAX)
         return 0;
-    if ((data[0] & 0xf0) == OPQ_DG_WHOLE) {
+    if ((data[0] & 0xf0) == OPQ_DG_WHOLE && q->ops) {
         ++q->rx_progress_seq;
-        if (q->ops)
-            q->ops->datagram(q->ops_user, data, datalen);
+        q->ops->datagram(q->ops_user, data, datalen);
         return 0;
     }
     if (!q->rx_dgrams) {
@@ -1885,6 +1884,15 @@ int opq_session_attach(opq *q, const opq_session_ops *ops, void *user) {
     q->ops = ops;
     q->ops_user = user;
     ngtcp2_conn_extend_max_streams_uni(q->conn, OPQ_UNI_STREAMS);
+    /* The peer was ready first. Its datagrams may even have come in one packet
+     * with the end of the handshake. */
+    for (; q->rx_dg_count; --q->rx_dg_count, q->rx_dg_head = (q->rx_dg_head + 1u) % OPQ_DGRAM_RING) {
+        const struct qdgram *d = &q->rx_dgrams[q->rx_dg_head];
+        if ((d->data[0] & 0xf0) == OPQ_DG_WHOLE)
+            ops->datagram(user, d->data, d->len);
+    }
+    free(q->rx_dgrams);
+    q->rx_dgrams = NULL;
     return 0;
 }
 void opq_session_detach(opq *q) {

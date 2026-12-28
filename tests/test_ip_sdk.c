@@ -57,15 +57,14 @@ static void service(void) {
     assert(fastp2p_client_set_mesh(c, "[]") == FASTP2P_EINVAL && !fastp2p_client_set_mesh(c, NULL));
     fastp2p_client_drop_peer(c, "client-b");
     assert(fastp2p_client_ping(c, NULL) == FASTP2P_ESTATE);
-    assert(fastp2p_client_relay_maintenance(c, "client-b", "renew") == FASTP2P_ESTATE);
 
     fastp2p_access_config access = {0};
     assert(!fastp2p_access_add(&access, FASTP2P_ACCESS_TCP, "8080:client-b:80"));
     assert(fastp2p_access_add(&access, FASTP2P_ACCESS_TCP, "8080:client-b:81"));
     assert(!fastp2p_access_allow(&access, false, "client-b:22") && access.inbound_count == 1);
 
-    char *report = fastp2p_client_report(c, FASTP2P_REPORT_NETWORK | FASTP2P_REPORT_RELAY_EVENTS);
-    assert(report && strstr(report, "\"client-b\"") && strstr(report, "\"events\""));
+    char *report = fastp2p_client_report(c, FASTP2P_REPORT_NETWORK);
+    assert(report && strstr(report, "\"client-b\""));
     fastp2p_free(report);
     report = fastp2p_client_report(NULL, FASTP2P_REPORT_NETWORK);
     assert(report && strstr(report, "\"peers\":[]"));

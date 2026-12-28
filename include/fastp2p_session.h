@@ -42,10 +42,11 @@ enum {
 /* ---- 引擎 ------------------------------------------------------------ */
 
 /* 嵌入模式。启动前调用一次，[属主线程]。
- * 默认值面向第三方应用：不建网卡、不改路由和防火墙、不接受对端的端口转发请求。 */
+ * 默认值面向第三方应用：不建网卡、不改路由和防火墙、不接受对端的端口转发请求。
+ * 因此只有先用 fastp2p_client_set_ip_io 自己收发 IP 包，才能加入虚拟组网。 */
 enum {
     FASTP2P_EMBED_ALLOW_FORWARD = 1u, /* 允许对端经本机访问其他地址。默认拒绝 */
-    FASTP2P_EMBED_SERVE_RELAY = 2u,   /* 允许本机为其他设备中继。默认拒绝 */
+    FASTP2P_EMBED_SERVE_RELAY = 2u,   /* 已无作用：设备不再为其他设备中继 */
     FASTP2P_EMBED_PORT_MAPPING = 4u   /* 允许请求路由器端口映射 */
 };
 FASTP2P_API int fastp2p_client_set_embedded(fastp2p_client *, unsigned flags);

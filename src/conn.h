@@ -63,6 +63,8 @@ int fp_conn_service(fp_conn *, uint64_t now);
 uint64_t fp_conn_deadline(fp_conn *, uint64_t now);
 /* More to send than one call may: service it again at once. */
 bool fp_conn_more(const fp_conn *);
+/* The carrier in use, 0: not known yet. */
+uint32_t fp_conn_current(const fp_conn *);
 /* End it now, for example because the peer is no longer allowed. */
 void fp_conn_end(fp_conn *, int code, const char *reason, uint64_t now);
 

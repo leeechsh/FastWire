@@ -34,14 +34,6 @@ int main(void) {
     assert(!fastp2p_client_create(&cfg, &c));
     printf("client=%zu slots=%d poll=%zu\n", sizeof(*c), NT,
            (32 + NP + 96 * NT + NA + FP_FORWARD_WAITS + SDWAN_LAN_PROBE_SLOTS) * sizeof(struct curl_waitfd));
-    /* A gateway policy must not turn a consumer into a relay provider. */
-    uint8_t policy[26] = {0};
-    op_put64(policy, 1);
-    policy[8] = POLICY_SERVE;
-    c->node_mesh = true;
-    apply_relay_policy(c, policy, sizeof(policy));
-    assert(c->relay_revision == 1 && !c->node_serve && !(c->relay_mask & POLICY_SERVE));
-    c->node_mesh = false;
     assert(mobile_wait(c, mono(), 0) == 10);
     assert(fastp2p_client_wake(c) == FASTP2P_ESTATE);
     assert(fastp2p_client_set_mobile_state(c, 0, on) == FASTP2P_EINVAL);

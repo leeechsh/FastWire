@@ -85,7 +85,8 @@ void fp_link_free(fp_link *, int code, const char *reason);
 bool fp_link_busy(fp_link *, uint64_t *grace, uint64_t now);
 void fp_link_recover(fp_link *, bool recovering, uint64_t silent, uint64_t now);
 /* route: changes whenever traffic moves to another way of the same kind. */
-void fp_link_service(fp_link *, fastp2p_path_kind path, uint32_t route, uint64_t now);
+void fp_link_moved(fp_link *, fastp2p_path_kind path, uint32_t route);
+void fp_link_service(fp_link *, uint64_t now);
 
 /* For the services. */
 opq *fp_link_quic(const fp_link *);

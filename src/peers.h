@@ -59,6 +59,8 @@ bool fp_peers_cut(const fp_peers *, uint64_t now);
 bool fp_peers_seeks(const fp_peers *, const char *peer, uint64_t now);
 /* It uses a relay now, so a direct path is still wanted. */
 bool fp_peers_relayed(const fp_peers *, const char *peer, uint64_t now);
+/* Where it is connected to directly, and with which socket. False: it is not. */
+bool fp_peers_address(const fp_peers *, const char *peer, op_socket *fd, op_addr *);
 /* The network has changed: try again soon. */
 void fp_peers_moved(fp_peers *);
 /* All of these peers. cursor starts at 0. */
@@ -99,7 +101,9 @@ void fp_attempt_free(fp_attempt *);
 
 /* Offer each packet from a shared socket. False: not one of these. */
 bool fp_peers_packet(fp_peers *, int family, const op_addr *from, const uint8_t *packet, size_t size, uint64_t now);
-/* Once per step, after the shared sockets were read. */
+/* Once per step, after the shared sockets were read: take what has arrived. */
+void fp_peers_receive(fp_peers *, uint64_t now);
+/* And later, once the services have what they want to send. */
 void fp_peers_service(fp_peers *, uint64_t now);
 /* When to call it again, 0 for at once. */
 uint64_t fp_peers_deadline(fp_peers *, uint64_t now);

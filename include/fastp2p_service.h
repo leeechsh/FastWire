@@ -95,18 +95,11 @@ FASTP2P_API const char *fastp2p_mesh_check(void);
 FASTP2P_API int fastp2p_port_available(const char *bind_ip, int udp, uint16_t port);
 /* "stopped", "listening", "relay" or "direct" for a configured forward. */
 FASTP2P_API const char *fastp2p_client_forward_state(const fastp2p_client *, int udp, uint16_t port);
-/* Measure the direct paths to a peer, or to all with NULL. The next report has
- * the result. ESTATE = no direct path, EIO = some probes could not be sent. */
+/* Connect to a member of the mesh, or to all with NULL. The next report has the
+ * path and its round trip time. ESTATE = not online, or no such member. */
 FASTP2P_API int fastp2p_client_ping(fastp2p_client *, const char *peer);
-/* Exercise the standby relay path through a node: "renew", "drain5", "drain12"
- * or "dedicated12". ESTATE = client not ready, ELIMIT = path busy or already
- * under maintenance, EIO = no such path. */
-FASTP2P_API int fastp2p_client_relay_maintenance(fastp2p_client *, const char *peer,
-                                                 const char *action);
 enum {
-    FASTP2P_REPORT_NETWORK = 1u,     /* Adapter state and peers. */
-    FASTP2P_REPORT_SITES = 2u,       /* Adds private relay addresses to the peers. */
-    FASTP2P_REPORT_RELAY_EVENTS = 4u /* Recent node relay events. */
+    FASTP2P_REPORT_NETWORK = 1u /* Adapter state and peers. */
 };
 /* A JSON object with the chosen parts, to be released with fastp2p_free. The
  * client may be NULL, which gives an empty network. NULL on failure. */

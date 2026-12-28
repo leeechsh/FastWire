@@ -255,7 +255,6 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
         if (json_object_object_get_ex(peer, "Userspace", &value) &&
             parse_services(&state->peers[i], value))
             return sdwan_reject(why, why_len, "invalid peer Userspace permission");
-        state->peers[i].app_index = -1;
     }
     state->peer_count = (unsigned)json_object_array_length(peers);
     if (json_object_object_get_ex(config, "DNS", &value) && value &&

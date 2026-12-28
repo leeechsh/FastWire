@@ -16,7 +16,7 @@ int fp_access_lookup(const fastp2p_client *, const char *host, fp_access_target 
 int fp_access_source(const fastp2p_client *, uint32_t src, uint32_t dst, fp_access_target *,
                      bool udp, uint16_t port, bool *granted);
 int fp_access_connected(op_socket);
-int fp_access_prepare_relay(fastp2p_client *, const char *peer);
+int fp_access_prepare(fastp2p_client *, const char *peer);
 struct curl_waitfd;
 typedef unsigned (*fp_access_wait_fn)(void *, struct curl_waitfd *, unsigned);
 int fp_access_bind(fastp2p_client *, fastp2p_ip_read_fn, fastp2p_ip_write_fn,

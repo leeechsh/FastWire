@@ -109,7 +109,7 @@ static void *end_run(void *arg) {
         fp_hub_service(e->hub, now);
         if (e->q) {
             if (e->link)
-                fp_link_service(e->link, FASTP2P_PATH_LAN, 0, now);
+                fp_link_service(e->link, now);
             if (opq_step(e->q) || e->lost) {
                 fp_link_free(e->link, FASTP2P_EUNREACH, "path lost");
                 e->link = NULL;
@@ -122,7 +122,7 @@ static void *end_run(void *arg) {
                 }
                 e->ready = 1;
                 if (e->link)
-                    fp_link_service(e->link, FASTP2P_PATH_LAN, 0, now);
+                    fp_link_service(e->link, now);
                 if (e->send_overlay) {
                     /* The tunnel encodes main=4 in little-endian order. */
                     const uint8_t frame[] = {4, 0, 1, 0, 42};

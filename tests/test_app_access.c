@@ -499,8 +499,16 @@ static int reject_save(void *context) {
 }
 
 static void managed_forwards(void) {
-    op_socket tmp = fp_access_listener(0, 0);
+    op_socket tmp = fp_access_listener(0, 0), same;
     assert(tmp >= 0);
+    /* A port that nobody uses for UDP either. */
+    while ((same = fp_access_listener(1, socket_port(tmp))) < 0) {
+        op_socket next = fp_access_listener(0, 0);
+        assert(next >= 0);
+        op_close(tmp);
+        tmp = next;
+    }
+    op_close(same);
     fastp2p_access_rule tcp = {.kind = FASTP2P_ACCESS_TCP, .port = socket_port(tmp), .target = 2222, .host = "client-b"};
     op_close(tmp);
     int saves = 0;

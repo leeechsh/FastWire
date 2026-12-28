@@ -1,5 +1,4 @@
 #include "fp_network.h"
-#include "../path/fp_path.h"
 #include <string.h>
 
 static uint32_t prefix_mask(unsigned bits) {
@@ -178,83 +177,4 @@ bool fp_net_forward(const fp_net_packet *p, bool hub, uint8_t *packet, size_t le
     packet[10] = (uint8_t)(~sum >> 8);
     packet[11] = (uint8_t)~sum;
     return true;
-}
-
-fp_route_kind fp_net_choose(fp_route_kind native, bool direct_verified, bool node, bool site) {
-    switch (fp_path_prefer(native == FP_ROUTE_DIRECT && direct_verified, node, site)) {
-    case FP_PATH_DIRECT: return FP_ROUTE_DIRECT;
-    case FP_PATH_PEER_RELAY: return FP_ROUTE_NODE;
-    case FP_PATH_SITE: return FP_ROUTE_SITE;
-    default: return native;
-    }
-}
-
-bool fp_net_wait(fp_route_kind choice, bool direct_verified, bool pending_grant) {
-    return choice == FP_ROUTE_NONE || (choice == FP_ROUTE_DIRECT && !direct_verified && pending_grant);
-}
-
-bool fp_net_enqueue(fp_net_queue *q, unsigned peers, unsigned owner, const uint8_t *packet,
-                    size_t length, uint64_t now, uint64_t opening_until) {
-    if (peers > FP_SDWAN_MAX_PEERS || owner >= peers || !packet || !length || length > FP_SDWAN_MTU || q->count >= FP_NET_QUEUE_LIMIT)
-        return false;
-    bool opening = now < opening_until;
-    unsigned same = 0;
-    for (unsigned i = 0; i < q->count; ++i)
-        if (q->items[i].owner == owner && ++same >= (opening ? 20u : 8u))
-            return false;
-    fp_net_pending *item = &q->items[q->count++];
-    item->expires = now + (opening ? UINT64_C(5000000000) : UINT64_C(1500000000));
-    item->owner = owner;
-    item->length = (unsigned)length;
-    memcpy(item->data, packet, length);
-    return true;
-}
-
-/* Do not let the compiler elide removal of plaintext on teardown. */
-static void truncate_queue(fp_net_queue *q, unsigned keep) {
-    volatile unsigned char *p = (volatile unsigned char *)(q->items + keep);
-    size_t bytes = (q->count - keep) * sizeof(q->items[0]);
-    while (bytes--)
-        *p++ = 0;
-    q->count = keep;
-}
-
-unsigned fp_net_clear(fp_net_queue *q) {
-    unsigned count = q->count;
-    truncate_queue(q, 0);
-    return count;
-}
-
-fp_net_batch fp_net_flush(fp_net_queue *q, fp_net_table *table, unsigned peers, uint64_t now,
-                          fp_net_send_fn retry, void *user) {
-    fp_net_batch result = {0};
-    unsigned keep = 0;
-    bool waiting[FP_SDWAN_MAX_PEERS] = {false};
-    for (unsigned i = 0; i < q->count; ++i) {
-        fp_net_pending *item = &q->items[i];
-        fp_net_packet p;
-        if (item->expires <= now || item->owner >= peers || item->owner >= FP_SDWAN_MAX_PEERS ||
-            fp_net_inspect(table, peers, FP_NET_LOCAL, item->data, item->length, &p) != FP_NET_OK ||
-            p.to != (int)item->owner) {
-            ++result.rejected;
-            continue;
-        }
-        /* Do not let a later packet overtake a waiting packet for the same
-         * peer. Other peers may still drain during this pass. */
-        fp_net_retry action = waiting[item->owner] ? FP_NET_WAIT :
-            retry(user, item->owner, item->data, item->length, now);
-        switch (action) {
-        case FP_NET_WAIT:
-            waiting[item->owner] = true;
-            if (keep != i)
-                q->items[keep] = *item;
-            ++keep;
-            break;
-        case FP_NET_SENT: ++result.sent; break;
-        case FP_NET_FAILED: ++result.failed; break;
-        default: ++result.rejected; break;
-        }
-    }
-    truncate_queue(q, keep);
-    return result;
 }

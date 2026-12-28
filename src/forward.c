@@ -1873,7 +1873,7 @@ static rule *rule_at(const fp_forwards *f, bool udp, uint16_t port) {
 }
 unsigned fp_forwards_count(const fp_forwards *f) {
     unsigned n = 0;
-    for (const rule *r = f->rules; r; r = r->next)
+    for (const rule *r = f ? f->rules : NULL; r; r = r->next)
         ++n;
     return n;
 }

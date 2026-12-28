@@ -5,8 +5,10 @@
     tests/e2e.py build/test-e2e sessions    the ways to find a peer for a session
     tests/e2e.py build/test-e2e recovery    a session while networks fail and change
     tests/e2e.py build/test-e2e relay       sessions and forwards that have or need a relay site
+    tests/e2e.py build/test-e2e-mesh mesh   the virtual network
+    tests/e2e.py build/test-e2e-mesh rate   and how fast it is
 
-The last two run their cases at the same time, or only those that contain the
+All but the first and the last run their cases at the same time, or only those that contain the
 next argument.
 
 Everything stays on 127.0.0.1 and needs no privileges.
@@ -28,7 +30,7 @@ from gateway import Gateway, Probes, certificate
 from relay_site import Site
 
 TOKEN = 9876543210123456  # above 2**53: a parser that uses floats breaks it
-NAMES = ("testAlpha", "testBravo")
+NAMES = alpha, bravo = "testAlpha", "testBravo"
 
 
 def free_port():
@@ -271,7 +273,6 @@ def without_direct(sub, body):
 
 
 def sessions(b):
-    alpha, bravo = NAMES
 
     def fresh(env=None):
         b.close()
@@ -512,7 +513,6 @@ def ride_out(b, happen, limit, ports=None, env=None, breaks=True):
     """Keep a session while something happens. limit: how many seconds it may
     then stand still in all. None: it must be given up after 15 s. breaks:
     whether the session notices. Returns ms."""
-    alpha, bravo = NAMES
     for name, peer in ((alpha, bravo), (bravo, alpha)):
         b.start(name, "call", peer, port=ports and ports[name], env=env)
     b.until("sign-in", lambda: b.gateway.signed_in == 2)
@@ -540,73 +540,74 @@ def ride_out(b, happen, limit, ports=None, env=None, breaks=True):
     return int(kept[2])
 
 
+def check(ok, what):
+    if not ok:
+        raise SystemExit("FAIL " + what)
+
+
+class Case:
+    """Two engines whose direct paths can be closed, and relay sites."""
+
+    def __init__(self, first, number, sites=1, direct=False, env=None, udp=True, loses=0):
+        self.d = first.d / str(number)
+        self.d.mkdir()
+        b = self.b = Bench(first.program, first.openssl, self.d)
+        self.sites = [Site(b.key, b.cert, udp=udp) for _ in range(sites)]
+        for site in self.sites:
+            site.loses = loses
+        b.gateway.sites = self.sites
+        self.between = Between(b)
+        self.between.direct = direct
+        self.env = {"FASTPEER_SITE_CA": str(b.cert), **(env or {})}
+
+    def start(self, apps=()):
+        for name, peer in ((alpha, bravo), (bravo, alpha)):
+            self.b.start(name, "call", peer, port=self.between.ports[name], env=self.env,
+                         apps=apps if name == alpha else ())
+        self.b.until("sign-in", lambda: self.b.gateway.signed_in == 2)
+
+    def out(self):
+        return self.b.out(alpha)
+
+    def paths(self):
+        return re.findall(r"^path (\w+)", self.out(), re.M)
+
+    def keep(self):
+        self.start()
+        self.b.say(alpha, "keep")
+        self.b.until("a session", lambda: "keeping" in self.out())
+
+    def path(self, name, seconds):
+        self.b.until("the path " + name, lambda: self.paths()[-1] == name or "closed" in self.out(), seconds)
+        check(self.paths()[-1] == name, "it was closed")
+
+    def kept(self, limit):
+        """Ends the session. All must have come through, never later than `limit` ms."""
+        time.sleep(1)
+        self.b.say(alpha)
+        self.b.until("the rest", lambda: re.search(r"kept|closed", self.out()), 10)
+        found = re.search(r"kept (\d+) of \1, longest gap (\d+) ms", self.out())
+        check(found, "it did not go on")
+        check(int(found[2]) <= limit, f"it stood still for {found[2]} ms")
+        check(not any(s.wrong for s in self.sites), "a wrong packet")
+        return int(found[2])
+
+    def over_udp(self, seconds, more=50):
+        """Both legs use UDP, and packets pass."""
+        site = self.sites[0]
+        before = site.over_udp
+        self.b.until("UDP", lambda: site.over_udp >= before + more and
+                     sum(bool(c.bound) for c in site.flows.values()) == 2, seconds)
+
+    def refused(self, seconds):
+        self.b.say(alpha)
+        self.b.processes.pop(alpha).wait(seconds)
+        check("could not reach the peer" in self.out(), "wrong answer: " + self.out())
+
+
 def relay(first):
-    alpha, bravo = NAMES
     if not ssl.HAS_TLSv1_3:
         raise SystemExit("this Python has no TLS 1.3, which relay sites need")
-
-    class Case:
-        """Two engines whose direct paths can be closed, and relay sites."""
-
-        def __init__(self, number, sites=1, direct=False, env=None, udp=True, loses=0):
-            self.d = first.d / str(number)
-            self.d.mkdir()
-            b = self.b = Bench(first.program, first.openssl, self.d)
-            self.sites = [Site(b.key, b.cert, udp=udp) for _ in range(sites)]
-            for site in self.sites:
-                site.loses = loses
-            b.gateway.sites = self.sites
-            self.between = Between(b)
-            self.between.direct = direct
-            self.env = {"FASTPEER_SITE_CA": str(b.cert), **(env or {})}
-
-        def start(self, apps=()):
-            for name, peer in ((alpha, bravo), (bravo, alpha)):
-                self.b.start(name, "call", peer, port=self.between.ports[name], env=self.env,
-                             apps=apps if name == alpha else ())
-            self.b.until("sign-in", lambda: self.b.gateway.signed_in == 2)
-
-        def out(self):
-            return self.b.out(alpha)
-
-        def paths(self):
-            return re.findall(r"^path (\w+)", self.out(), re.M)
-
-        def keep(self):
-            self.start()
-            self.b.say(alpha, "keep")
-            self.b.until("a session", lambda: "keeping" in self.out())
-
-        def path(self, name, seconds):
-            self.b.until("the path " + name, lambda: self.paths()[-1] == name or "closed" in self.out(), seconds)
-            check(self.paths()[-1] == name, "it was closed")
-
-        def kept(self, limit):
-            """Ends the session. All must have come through, never later than `limit` ms."""
-            time.sleep(1)
-            self.b.say(alpha)
-            self.b.until("the rest", lambda: re.search(r"kept|closed", self.out()), 10)
-            found = re.search(r"kept (\d+) of \1, longest gap (\d+) ms", self.out())
-            check(found, "it did not go on")
-            check(int(found[2]) <= limit, f"it stood still for {found[2]} ms")
-            check(not any(s.wrong for s in self.sites), "a wrong packet")
-            return int(found[2])
-
-        def over_udp(self, seconds, more=50):
-            """Both legs use UDP, and packets pass."""
-            site = self.sites[0]
-            before = site.over_udp
-            self.b.until("UDP", lambda: site.over_udp >= before + more and
-                         sum(bool(c.bound) for c in site.flows.values()) == 2, seconds)
-
-        def refused(self, seconds):
-            self.b.say(alpha)
-            self.b.processes.pop(alpha).wait(seconds)
-            check("could not reach the peer" in self.out(), "wrong answer: " + self.out())
-
-    def check(ok, what):
-        if not ok:
-            raise SystemExit("FAIL " + what)
 
     def nothing_direct(c):
         c.start()
@@ -845,7 +846,7 @@ def relay(first):
     }
 
     def case(number, check_case, options):
-        c = Case(number, **options)
+        c = Case(first, number, **options)
         try:
             return check_case(c)
         except BaseException:
@@ -857,15 +858,175 @@ def relay(first):
     together([(what, lambda i=i, how=how: case(i, *how)) for i, (what, how) in enumerate(cases.items())])
 
 
+def mesh(first):
+    """The virtual network, with packets that tests/test_e2e_mesh.c makes."""
+    names = (*NAMES, "testCharly")
+    address = {n: f"10.3.2.{i + 1}" for i, n in enumerate(names)}
+
+    def config(own, count=2, **more):
+        return json.dumps({"Subnet": "10.3.2.0/24", "Address": address[own],
+                           "Peers": [{"Node": n, "Address": address[n]} for n in names[:count] if n != own], **more})
+
+    class Net(Case):
+        def begin(self, count=2, **more):
+            for n in names[:count]:
+                self.b.start(n, config(n, count, **more), port=self.between.ports.get(n), env=self.env)
+            self.b.until("sign-in", lambda: self.b.gateway.signed_in == count)
+
+        def send(self, own, to, count=100):
+            """Starts, and gives what tells how it went."""
+            before = len(re.findall("^answered", self.b.out(own), re.M))
+            self.b.say(own, f"send {address[to]} {count}")
+
+            def result(least=.95, gap=None, seconds=20):
+                found = []
+
+                def ready():
+                    found[:] = re.findall(r"^answered (\d+) of \d+ in (\d+) ms, longest gap (\d+)", self.b.out(own), re.M)
+                    return len(found) > before
+                self.b.until("the answers", ready, seconds)
+                got, _, longest = map(int, found[-1])
+                check(got >= least * count, f"{own} got {got} of {count} answers from {to}")
+                check(gap is None or longest <= gap, f"it stood still for {longest} ms")
+                return longest
+            return result
+
+        def link(self, own, to):
+            count = self.b.out(own).count("\nreport") + self.b.out(own).startswith("report")
+            self.b.say(own, "report")
+            self.b.until("a report", lambda: self.b.out(own).count("report {") > count and self.b.out(own).endswith("\n"), 5)
+            last = json.loads(self.b.out(own).split("report ")[-1].splitlines()[0])
+            return next((p.get("link") for p in last["peers"] if p["name"] == to), None)
+
+    def direct(c):
+        c.begin()
+        time.sleep(.5)
+        check(not c.b.gateway.asked, "it connected without a reason")
+        there, back = c.send(alpha, bravo), c.send(bravo, alpha)
+        gap = max(there(.98), back(.98))
+        check(c.link(alpha, bravo) == c.link(bravo, alpha) == "direct", "not a direct link")
+        check(c.b.gateway.meetings == 1, "more than one connection")
+        return gap
+
+    def by_relay(c):
+        c.begin()
+        c.send(alpha, bravo)(.98)
+        check(c.link(alpha, bravo) == "relay" and c.sites[0].forwarded, "not a relay")
+        later = c.send(alpha, bravo, 3000)
+        time.sleep(1)
+        c.between.direct = True
+        c.b.until("the direct path", lambda: c.link(alpha, bravo) == "direct", 25)
+        return later(.99, 500, 40)
+
+    def direct_dies(c):
+        c.begin()
+        c.send(alpha, bravo)(.98)
+        c.b.until("the direct path", lambda: c.link(alpha, bravo) == "direct", 25)
+        later = c.send(alpha, bravo, 1000)
+        time.sleep(1)
+        c.between.direct = False
+        return later(.6, 3000, 20)
+
+    def strict(c):
+        c.begin(Relay="forbid")
+        c.send(alpha, bravo, 20)(0)
+        check(not c.sites[0].forwarded, "it used the site")
+        c.between.direct = True
+        c.b.until("the direct path", lambda: c.send(alpha, bravo, 20)(0) or c.link(alpha, bravo) == "direct", 40)
+        return c.send(alpha, bravo)(.98)
+
+    def center(c):
+        c.begin(3, Mode="central", Center=names[2])
+        there, back = c.send(alpha, bravo), c.send(bravo, names[2])
+        gap = max(there(.98), back(.98))
+        check(c.b.gateway.meetings == 2, f"{c.b.gateway.meetings} connections")
+        return gap
+
+    def restarts(c):
+        """One of them starts again, then the gateway."""
+        c.begin()
+        c.send(alpha, bravo)(.98)
+        c.b.kill(bravo)
+        c.b.start(bravo, config(bravo), port=c.between.ports[bravo], env=c.env)
+        c.b.until("sign-in", lambda: c.b.gateway.signed_in == 3)
+        begin = time.time()
+        while c.send(alpha, bravo, 20)(0) is None or not re.findall(r"answered 20 of 20", c.b.out(alpha)):
+            check(time.time() - begin < 20, "no new connection")
+        took = int((time.time() - begin) * 1000)
+        later = c.send(alpha, bravo, 1000)
+        c.b.restart_gateway()
+        c.b.gateway.sites, c.b.gateway.edit = c.sites, c.between.edit
+        later(.99, 500)
+        return took
+
+    def changed(c):
+        """Another member joins, and one leaves."""
+        c.begin()
+        later = c.send(alpha, bravo, 600)
+        time.sleep(1)
+        c.b.say(alpha, "mesh " + config(alpha, 3))
+        gap = later(.99, 300)
+        c.b.start(names[2], config(names[2], 3), env=c.env)
+        c.b.until("sign-in", lambda: c.b.gateway.signed_in == 3)
+        c.send(alpha, names[2])(.98)
+        c.b.say(alpha, "mesh " + json.dumps({**json.loads(config(alpha, 3)),
+                                             "Peers": [{"Node": names[2], "Address": address[names[2]]}]}))
+        c.b.until("the change", lambda: c.b.out(alpha).count("configured") == 2, 5)
+        c.send(bravo, alpha, 50)(0)
+        check(re.findall(r"^answered 0 of 50", c.b.out(bravo), re.M), "a stranger was answered")
+        c.send(alpha, names[2])(.98)
+        return gap
+
+    cases = {
+        "a mesh over a direct path": (direct, {"direct": True, "sites": 0}),
+        "a mesh over a relay, then a direct path": (by_relay, {}),
+        "the direct path of a mesh dies": (direct_dies, {"direct": True}),
+        "a mesh wants no relay": (strict, {}),
+        "a mesh with a center": (center, {"direct": True}),
+        "a member starts again, and the gateway": (restarts, {"direct": True}),
+        "the mesh is changed": (changed, {"direct": True}),
+    }
+
+    def case(number, check_case, options):
+        c = Net(first, number, **options)
+        try:
+            return check_case(c)
+        except BaseException:
+            print({n: c.b.out(n)[-600:] for n in c.b.processes})
+            c.b.show()
+            raise
+        finally:
+            c.b.close()
+    together([(what, lambda i=i, how=how: case(i, *how)) for i, (what, how) in enumerate(cases.items())])
+
+
+def rate(b):
+    """How much a mesh carries between two engines, straight over the loopback."""
+    for own, peer, a, z in ((alpha, bravo, 1, 2), (bravo, alpha, 2, 1)):
+        b.start(own, json.dumps({"Subnet": "10.3.2.0/24", "Address": f"10.3.2.{a}",
+                                 "Peers": [{"Node": peer, "Address": f"10.3.2.{z}"}]}))
+    b.until("sign-in", lambda: b.gateway.signed_in == 2)
+    b.say(alpha, "send 10.3.2.2 50")
+    b.until("the link", lambda: "answered" in b.out(alpha))
+    for kb in 256, 1024:
+        for _ in range(3):
+            count = b.out(alpha).count("rate ")
+            b.say(alpha, f"rate 10.3.2.2 3000 {kb}")
+            b.until("the result", lambda: b.out(alpha).count("rate ") > count)
+            print(f"{kb} KB under way: {b.out(alpha).splitlines()[-1]}", flush=True)
+
+
 def together(cases):
-    """Run them at the same time: they mostly wait."""
-    failures, chosen = [], "".join(sys.argv[3:4])
+    """Run them at the same time: they mostly wait. But all gateways, relay sites
+    and wires are in this process, and a slow computer would disturb the times."""
+    failures, chosen, places = [], "".join(sys.argv[3:4]), threading.Semaphore(max(3, 2 * (os.cpu_count() or 1) - 4))
 
     def run(what, case):
-        try:
-            print(f"PASS {what}: {case()} ms", flush=True)
-        except BaseException as e:
-            failures.append(f"{what}: {e}")
+        with places:
+            try:
+                print(f"PASS {what}: {case()} ms", flush=True)
+            except BaseException as e:
+                failures.append(f"{what}: {e}")
     threads = [threading.Thread(target=run, args=case) for case in cases if chosen in case[0]]
     for t in threads:
         t.start()
@@ -876,7 +1037,6 @@ def together(cases):
 
 
 def recovery(first):
-    alpha, bravo = NAMES
 
     def outage(seconds):
         def run(b, between):
@@ -936,7 +1096,7 @@ def main():
             raise SystemExit(f"ports 27180-27183 on 127.0.0.1 are needed: {e}")
         b = Bench(program, openssl, Path(d))
         try:
-            {"sessions": sessions, "recovery": recovery, "relay": relay}.get("".join(sys.argv[2:3]), forwards)(b)
+            {"sessions": sessions, "recovery": recovery, "relay": relay, "mesh": mesh, "rate": rate}.get("".join(sys.argv[2:3]), forwards)(b)
         except BaseException:
             b.show()
             raise

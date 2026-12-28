@@ -505,6 +505,18 @@ static bool seeks(const peer *e, uint64_t now) {
     return s.seek || (s.relayed && !e->attempts && now >= e->punch_at);
 }
 bool fp_peers_relayed(const fp_peers *p, const char *name, uint64_t now) { return p && relayed(peer_find(p, name), now); }
+bool fp_peers_address(const fp_peers *p, const char *name, op_socket *fd, op_addr *out) {
+    const peer *e = p ? peer_find(p, name) : NULL;
+    uint32_t at = e && e->conn ? fp_conn_current(e->conn) : 0;
+    for (const way *w = at ? p->ways : NULL; w; w = w->next)
+        if (w->peer == e && w->carrier == at && !w->dead && !w->relay) {
+            if (fd)
+                *fd = w->fd >= 0 ? w->fd : p->o.listeners[w->family];
+            *out = w->to;
+            return true;
+        }
+    return false;
+}
 void fp_peers_moved(fp_peers *p) {
     for (peer *e = p ? p->peers : NULL; e; e = e->next)
         e->punches = 0, e->punch_at = 0;
@@ -666,7 +678,7 @@ static void read_socket(way *w, uint64_t now) {
     }
     w->owner->more = true;
 }
-void fp_peers_service(fp_peers *p, uint64_t now) {
+void fp_peers_receive(fp_peers *p, uint64_t now) {
     if (!p)
         return;
     p->more = false;
@@ -675,6 +687,10 @@ void fp_peers_service(fp_peers *p, uint64_t now) {
         if (w->fd >= 0 && !w->dead)
             read_socket(w, now);
     }
+}
+void fp_peers_service(fp_peers *p, uint64_t now) {
+    if (!p)
+        return;
     for (peer *e = p->peers; e; e = e->next)
         relays_service(p, e, now);
     for (way *w = p->ways; w; w = w->next)

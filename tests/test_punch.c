@@ -167,6 +167,7 @@ static void step(end *e) {
             CHECK(fp_peers_packet(e->peers, 0, &from, data, (size_t)n, now) || n < 100);
         }
     fp_hub_service(e->client.hub, now);
+    fp_peers_receive(e->peers, now);
     fp_peers_service(e->peers, now);
     fp_hub_dispatch(e->client.hub);
 }

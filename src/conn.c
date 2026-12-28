@@ -318,9 +318,20 @@ static int ended(fp_conn *c, int code, const char *reason) {
     finish(c, code, reason, true);
     return -1;
 }
+/* Which way it goes. Services that avoid relays depend on it. */
+static void look(fp_conn *c) {
+    const opq_path *at = c->link ? opq_path_current(c->q) : NULL;
+    if (!at || !at->user)
+        return;
+    const slot *s = at->user;
+    c->kind = s->carrier.kind;
+    c->route = s->handle;
+    fp_link_moved(c->link, c->kind, c->route);
+}
 int fp_conn_service(fp_conn *c, uint64_t now) {
     if (c->ended)
         return -1;
+    look(c); /* it may have moved with a packet of the peer */
     if (opq_step(c->q))
         return opq_refused(c->q) ? unproven(c) : ended(c, FASTP2P_EUNREACH, opq_error(c->q));
     if (!c->ready && opq_ready(c->q)) {
@@ -340,17 +351,12 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
             fp_pathset_busy(&c->paths, busy, now);
         fp_pathset_grace(&c->paths, grace);
         act(c, now);
-        const opq_path *at = opq_path_current(c->q);
-        if (at && at->user) {
-            const slot *s = at->user;
-            c->kind = s->carrier.kind;
-            c->route = s->handle;
-        }
+        look(c);
         fp_pathset_status st = fp_pathset_get(&c->paths, now);
         fp_link_recover(c->link, st.state != FP_PATHSET_UP, st.silent, now);
         if (st.state == FP_PATHSET_LOST)
             return ended(c, FASTP2P_EUNREACH, "the connection was lost");
-        fp_link_service(c->link, c->kind, c->route, now);
+        fp_link_service(c->link, now);
     }
     return opq_flush_tx(c->q) < 0 ? ended(c, FASTP2P_EUNREACH, opq_error(c->q)) : 0;
 }
@@ -363,6 +369,7 @@ uint64_t fp_conn_deadline(fp_conn *c, uint64_t now) {
                                    : c->idle_since + (c->client ? IDLE_TIME : IDLE_SERVER);
     return at < other ? at : other;
 }
+uint32_t fp_conn_current(const fp_conn *c) { return c->link ? c->route : 0; }
 bool fp_conn_more(const fp_conn *c) { return !c->ended && opq_has_more_tx(c->q); }
 fp_conn_status fp_conn_get(const fp_conn *c, uint64_t now) {
     fp_conn_status s = {.open = c->link != NULL, .ended = c->ended, .code = c->code, .reason = c->reason};

@@ -82,7 +82,6 @@ _fastp2p_mesh_check
 _fastp2p_port_available
 _fastp2p_client_forward_state
 _fastp2p_client_ping
-_fastp2p_client_relay_maintenance
 _fastp2p_client_report
 _fastp2p_device_sign
 _fastp2p_client_set_update_handler
