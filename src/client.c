@@ -4944,8 +4944,14 @@ static unsigned mapping_retry(fastp2p_client *c, const tunnel *t, uint64_t now, 
         memset(&c->mapping_retry[slot], 0, sizeof(c->mapping_retry[slot]));
         return 0;
     }
-    if (change > 0 && t->state == T_PUNCH && !t->punch_rx_logged && !t->node_progress &&
-        !t->path_count && !t->feedback_count && !t->udp_sub0_seen && !t->udp_sub1_seen) {
+    /* A candidate or peer hint alone does not prove a return path.
+     * Count it only on expiry, never while the path check is running. */
+    bool silent = !t->punch_rx_logged && !t->node_progress && !t->path_count &&
+                  !t->feedback_count && !t->udp_sub0_seen && !t->udp_sub1_seen;
+    bool unconfirmed = t->path_check && (t->path_count || t->feedback_count) &&
+                       !t->udp_sub1_seen && !t->node_grant && !t->node_pending &&
+                       !t->relay_wait && t->relay_link < 0;
+    if (change > 0 && t->state == T_PUNCH && (silent || unconfirmed)) {
         c->mapping_retry[slot].peer = key;
         c->mapping_retry[slot].node = !!t->node_grant;
         c->mapping_retry[slot].until = now + 120 * NS;
