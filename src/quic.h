@@ -93,5 +93,36 @@ typedef struct {
 int opq_get_stats(const opq *q, opq_stats *out);
 /* TLS exporter value, equal on both ends of this connection only. */
 int opq_export(const opq *q, const char *label, uint8_t *out, size_t size);
+/* One connection over several opaque packet paths, with no socket of its own.
+ * The owner moves packets and names each use of a path with an id. Only the
+ * client picks ids, and a move must use a higher one than every move before,
+ * also when it goes back to the same place: ngtcp2 does not validate a path
+ * that it remembers, so an old id could move onto a dead path. */
+typedef struct {
+    uint32_t id; /* not 0 */
+    size_t mtu;  /* largest packet it carries, at least 1200 */
+    /* 0 sent or lost, 1 busy (offered again), 2 larger than the path allows.
+     * Runs inside step or flush and must not call back into the same opq. */
+    int (*send)(void *user, uint32_t id, const uint8_t *packet, size_t length);
+    void *user;
+} opq_path;
+/* Both ends name the handshake path with the same id. */
+opq *opq_new_routed(const opq_path *first, int server, const char *tls_host);
+/* 1 if the packet is new and from the peer, 0 if ignored, -1 if the connection
+ * ended. That 1 does not prove that our own packets arrive. A server learns a
+ * path from the first such packet, and later answers through it. */
+int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t length);
+/* Client only. Traffic moves once the new path has answered, or at once if
+ * immediate. Use that when the current path is dead: the server cannot answer
+ * a challenge while lost packets fill its congestion window, and only a normal
+ * packet on the new path makes it start afresh. Each move uses a connection
+ * ID, so first make sure by other means that the path answers. -1 means that
+ * nothing changed and the same id may be tried again later. */
+int opq_path_migrate(opq *q, const opq_path *path, int immediate);
+/* Of the latest move only: 0 pending, 1 validated, -1 failed. */
+int opq_path_result(const opq *q, uint32_t id);
+uint32_t opq_path_current(const opq *q);
+/* The carrier is gone: its send is never called again. */
+void opq_path_remove(opq *q, uint32_t id);
 void opq_free(opq *q);
 #endif

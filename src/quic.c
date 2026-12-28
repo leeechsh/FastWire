@@ -57,6 +57,7 @@ struct qdgram {
 #define OPQ_RATE_SPAN UINT64_C(1000000000)
 #define OPQ_RATE_STEP UINT64_C(50000000)
 #define OPQ_RATE_SLOTS 24u
+#define OPQ_ROUTES 8u
 struct opq {
     ngtcp2_crypto_conn_ref ref;
     ngtcp2_conn *conn;
@@ -113,6 +114,12 @@ struct opq {
     unsigned rate_count;
     uint64_t waited_ns, wait_since; /* data was ready, but could not be sent */
     uint64_t big_dg_since; /* first large session datagram without an ACK since */
+    /* Routed mode: every path is a pair of made-up addresses, and packets
+     * leave through its callback. No socket belongs to the connection. */
+    struct opq_route { opq_path path; uint64_t used; } routes[OPQ_ROUTES];
+    int routed, path_result;
+    uint32_t route_current, route_last, path_result_id;
+    uint64_t route_clock; /* orders the uses of the routes */
     char error[160];
 };
 static int quic_env_flag(const char *name, int def_val) {
@@ -441,6 +448,7 @@ done:
         identity.failed = 1;
     }
 }
+static int is_fatal_quic_read_err(int rv);
 static fp_identity *get_identity(void) {
     op_once_run(&identity_once, identity_init);
     return identity.ready ? &identity : NULL;
@@ -489,6 +497,70 @@ static int opq_nonce_record(opq *q, const uint8_t *nonce, uint8_t len) {
         ++q->seen_nonce_count;
     return 1;
 }
+static struct opq_route *route_by_id(opq *q, uint32_t id) {
+    for (unsigned i = 0; id && i < OPQ_ROUTES; ++i)
+        if (q->routes[i].path.id == id)
+            return &q->routes[i];
+    return NULL;
+}
+static uint32_t route_id(const struct sockaddr *a) {
+    uint32_t id = 0;
+    if (a && a->sa_family == AF_INET6)
+        memcpy(&id, &((const struct sockaddr_in6 *)a)->sin6_addr.s6_addr[8], sizeof(id));
+    return id;
+}
+/* 100::/64 is the discard prefix: never a real endpoint. */
+static ngtcp2_path route_path(uint32_t id, struct sockaddr_in6 ends[2]) {
+    memset(ends, 0, 2 * sizeof(*ends));
+    for (int i = 0; i < 2; ++i) {
+        ends[i].sin6_family = AF_INET6;
+        ends[i].sin6_port = htons(1);
+        ends[i].sin6_addr.s6_addr[0] = 1;
+        memcpy(&ends[i].sin6_addr.s6_addr[8], &id, sizeof(id));
+        ends[i].sin6_addr.s6_addr[15] = (uint8_t)(i + 1);
+    }
+    return (ngtcp2_path){{(struct sockaddr *)&ends[0], sizeof(ends[0])},
+                         {(struct sockaddr *)&ends[1], sizeof(ends[1])}, NULL};
+}
+/* Its own slot, else a free one, else the one unused for longest. Free slots
+ * were never used, so they sort first. */
+static struct opq_route *route_store(opq *q, const opq_path *path) {
+    struct opq_route *r = route_by_id(q, path->id);
+    if (!r)
+        for (unsigned i = 0; i < OPQ_ROUTES; ++i)
+            if ((!q->routes[i].path.id || q->routes[i].path.id != q->route_current) &&
+                (!r || q->routes[i].used < r->used))
+                r = &q->routes[i];
+    r->path = *path;
+    r->used = ++q->route_clock;
+    return r;
+}
+/* After any call that may have moved the connection to another path. */
+static void route_sync(opq *q) {
+    const ngtcp2_path *np = q->routed && q->conn ? ngtcp2_conn_get_path(q->conn) : NULL;
+    uint32_t id = np ? route_id(np->remote.addr) : 0;
+    if (!id || id == q->route_current)
+        return;
+    q->route_current = id;
+    memcpy(&q->peer, np->remote.addr, sizeof(struct sockaddr_in6));
+    q->peer_len = sizeof(struct sockaddr_in6);
+    /* Start at the size every path carries. probe_mtu raises it again. */
+    q->tx_mtu = OPQ_MTU_FALLBACK;
+    q->mtu_probe_at = 0;
+    q->big_dg_since = q->big_tx_sent_ns = 0;
+    q->big_tx_active = q->big_tx_pto_streak = 0;
+}
+static int path_validated(ngtcp2_conn *conn, uint32_t flags, const ngtcp2_path *path,
+                          const ngtcp2_path *old, ngtcp2_path_validation_result res, void *user) {
+    opq *q = user;
+    (void)conn;
+    (void)flags;
+    (void)old;
+    /* Starting a move aborts the one before it, whose id no longer matches. */
+    if (q->routed && q->path_result_id && route_id(path->remote.addr) == q->path_result_id)
+        q->path_result = res == NGTCP2_PATH_VALIDATION_RESULT_SUCCESS ? 1 : -1;
+    return 0;
+}
 static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_id) {
     ngtcp2_callbacks cb = {
         .client_initial = ngtcp2_crypto_client_initial_cb,
@@ -516,6 +588,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
         .delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb,
         .get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb,
         .version_negotiation = ngtcp2_crypto_version_negotiation_cb,
+        .path_validation = path_validated,
     };
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
@@ -524,6 +597,8 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
                         {(struct sockaddr *)&q->peer, q->peer_len},
                         NULL};
     q->tx_mtu = quic_mtu_1380_enabled() ? OPQ_MTU_DEFAULT : OPQ_MTU_FALLBACK;
+    if (q->routed)
+        q->tx_mtu = OPQ_MTU_FALLBACK; /* probe_mtu raises it on a wide path */
     ngtcp2_settings_default(&settings);
     static const uint32_t versions[] = {OPQ_VERSION};
     settings.preferred_versions = versions;
@@ -546,6 +621,10 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     params.initial_max_stream_data_uni = OPQ_UNI_WINDOW;
     params.max_idle_timeout = 60 * NGTCP2_SECONDS;
     params.max_udp_payload_size = 2048;
+    /* Every migration uses up a connection ID, and new ones cannot arrive
+     * while all paths are dead. The default leaves a single spare. */
+    if (q->routed)
+        params.active_connection_id_limit = 8;
     params.max_ack_delay = 5 * NGTCP2_MILLISECONDS;
     if (q->datagram_allowed)
         params.max_datagram_frame_size = OPQ_DGRAM_MAX;
@@ -575,7 +654,8 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     return 0;
 }
 static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
-                   int server, int shared, const uint8_t *direct_id, const char *tls_host) {
+                   int server, int shared, const uint8_t *direct_id, const char *tls_host,
+                   const opq_path *first) {
     if ((size_t)peer_len > sizeof(struct sockaddr_storage))
         return NULL;
     opq *q = calloc(1, sizeof(*q));
@@ -596,7 +676,16 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
     q->local_len = sizeof(q->local);
     q->ref.get_conn = get_conn;
     q->ref.user_data = q;
-    if (op_getsockname(fd, (struct sockaddr *)&q->local, &q->local_len))
+    if (first) {
+        q->routed = 1;
+        q->route_current = q->route_last = first->id;
+        (void)route_store(q, first);
+        struct sockaddr_in6 ends[2];
+        (void)route_path(first->id, ends);
+        memcpy(&q->local, &ends[0], sizeof(ends[0]));
+        memcpy(&q->peer, &ends[1], sizeof(ends[1]));
+        q->local_len = q->peer_len = sizeof(struct sockaddr_in6);
+    } else if (op_getsockname(fd, (struct sockaddr *)&q->local, &q->local_len))
         goto error;
     fp_identity *id = get_identity();
     if (!id)
@@ -635,14 +724,91 @@ error:
 }
 opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
              const char *tls_host) {
-    return create(fd, peer, peer_len, server, 0, NULL, tls_host);
+    return create(fd, peer, peer_len, server, 0, NULL, tls_host, NULL);
 }
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host) {
-    return create(fd, peer, peer_len, 0, 0, id, tls_host);
+    return create(fd, peer, peer_len, 0, 0, id, tls_host, NULL);
 }
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len) {
-    return create(fd, peer, peer_len, 1, 1, NULL, NULL);
+    return create(fd, peer, peer_len, 1, 1, NULL, NULL, NULL);
+}
+static int path_usable(const opq_path *path) {
+    return path && path->id && path->send && path->mtu >= OPQ_MTU_FALLBACK;
+}
+opq *opq_new_routed(const opq_path *first, int server, const char *tls_host) {
+    struct sockaddr_in6 none = {.sin6_family = AF_INET6};
+    return path_usable(first) ? create(OP_INVALID_SOCKET, (struct sockaddr *)&none, sizeof(none),
+                                       server, 1, NULL, tls_host, first)
+                              : NULL;
+}
+void opq_path_remove(opq *q, uint32_t id) {
+    struct opq_route *r = q ? route_by_id(q, id) : NULL;
+    if (r && id == q->route_current)
+        r->path.send = NULL; /* packets are lost until the connection moves */
+    else if (r)
+        memset(r, 0, sizeof(*r));
+}
+int opq_path_migrate(opq *q, const opq_path *path, int immediate) {
+    if (!q || !q->routed || q->server || !q->ready || q->failed || !path_usable(path) ||
+        path->id <= q->route_last)
+        return -1;
+    struct sockaddr_in6 ends[2];
+    ngtcp2_path np = route_path(path->id, ends);
+    uint32_t was = q->path_result_id;
+    int was_result = q->path_result;
+    q->path_result = 0;
+    q->path_result_id = path->id;
+    int rv = immediate ? ngtcp2_conn_initiate_immediate_migration(q->conn, &np, now_ns())
+                       : ngtcp2_conn_initiate_migration(q->conn, &np, now_ns());
+    if (rv) { /* no connection ID to spare, or the handshake is not confirmed */
+        q->path_result_id = was;
+        q->path_result = was_result;
+        return -1;
+    }
+    q->route_last = path->id;
+    (void)route_store(q, path);
+    route_sync(q);
+    return 0;
+}
+int opq_path_result(const opq *q, uint32_t id) {
+    return q && id && q->path_result_id == id ? q->path_result : 0;
+}
+uint32_t opq_path_current(const opq *q) {
+    return q ? q->route_current : 0;
+}
+int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t length) {
+    if (!q || !q->routed || q->failed || !path_usable(from) || !packet || !length ||
+        !(packet[0] & 0x40))
+        return 0;
+    /* A client chose every id itself. The handshake stays on its first path. */
+    if (from->id != q->route_current && (!q->ready || (!q->server && !route_by_id(q, from->id))))
+        return 0;
+    if (!q->conn) {
+        if (!opq_is_initial(packet, length))
+            return 0;
+        ngtcp2_pkt_hd first;
+        if (ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 || init_conn(q, &first, NULL))
+            return -1;
+    }
+    struct sockaddr_in6 ends[2];
+    ngtcp2_path path = route_path(from->id, ends);
+    ngtcp2_pkt_info pi = {0};
+    opq_rx_auth_ok = 0;
+    opq_rx_nonce_len = 0;
+    int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, packet, length, now_ns());
+    int fresh = opq_rx_auth_ok && opq_nonce_record(q, opq_rx_nonce, opq_rx_nonce_len);
+    opq_rx_auth_ok = 0;
+    opq_rx_nonce_len = 0;
+    if (rv)
+        return is_fatal_quic_read_err(rv) ? fail(q, "QUIC packet", rv) : 0;
+    /* A server learns an id only from a packet that the peer really sent. */
+    if (fresh && q->ready && !(packet[0] & 0x80u)) {
+        q->last_rx_ns = now_ns();
+        (void)route_store(q, from);
+    }
+    route_sync(q);
+    return fresh;
 }
 void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]) {
     if (!q || !id)
@@ -773,6 +939,16 @@ static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_l
                           const uint8_t *data, size_t len) {
     op_ssize n;
     unsigned index;
+    if (q->routed) {
+        struct opq_route *r = route_by_id(q, route_id(peer));
+        int rv = r && r->path.send ? r->path.send(r->path.user, r->path.id, data, len) : 0;
+        if (rv != 2)
+            return rv == 1;
+        if (q->tx_mtu <= OPQ_MTU_FALLBACK)
+            return 0;
+        q->tx_mtu = OPQ_MTU_FALLBACK;
+        return 2;
+    }
     do {
         n = op_underlay_send_index(q->fd, data, len, MSG_DONTWAIT, peer, peer_len, &index);
     } while (n < 0 && errno == EINTR);
@@ -841,7 +1017,7 @@ static int client_matches_asymmetric_peer(const opq *q, const uint8_t *packet, s
     return opq_matches_dcid(q, packet, length);
 }
 int opq_peer_endpoint(const opq *q, struct sockaddr_storage *out, op_socklen *out_len) {
-    if (!q || !out || !out_len)
+    if (!q || q->routed || !out || !out_len)
         return -1;
     *out = q->peer;
     *out_len = q->peer_len;
@@ -865,6 +1041,10 @@ static int is_fatal_quic_read_err(int rv) {
            rv == NGTCP2_ERR_CALLBACK_FAILURE || rv == NGTCP2_ERR_NOMEM;
 }
 static void sync_authenticated_peer(opq *q) {
+    if (q && q->routed) {
+        route_sync(q);
+        return;
+    }
     if (!q || !q->conn || !q->ready || (!q->server && q->server_rebound))
         return;
     const ngtcp2_path *np = ngtcp2_conn_get_path(q->conn);
@@ -878,7 +1058,7 @@ static void sync_authenticated_peer(opq *q) {
 }
 int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct sockaddr *peer,
                      op_socklen peer_len) {
-    if (!q || q->failed || !packet || !length || !(packet[0] & 0x40))
+    if (!q || q->routed || q->failed || !packet || !length || !(packet[0] & 0x40))
         return 0;
     const struct sockaddr *src = peer ? peer : (const struct sockaddr *)&q->peer;
     op_socklen src_len = peer ? peer_len : q->peer_len;
@@ -1118,6 +1298,9 @@ static void update_dg_sojourn(opq *q) {
 static int probe_mtu(opq *q, uint64_t now) {
     if (!q->ops || !q->ready || q->tx_mtu != OPQ_MTU_FALLBACK || !quic_mtu_1380_enabled())
         return 0;
+    const struct opq_route *route = q->routed ? route_by_id(q, q->route_current) : NULL;
+    if (q->routed && (!route || route->path.mtu < OPQ_MTU_DEFAULT))
+        return 0;
     if (!q->mtu_probe_at) {
         q->mtu_probe_wait = OPQ_MTU_PROBE_MIN;
         q->mtu_probe_at = now + q->mtu_probe_wait;
@@ -1221,6 +1404,10 @@ static int flush_packets(opq *q) {
     }
     if (!q->server && q->stream == -1 && q->ready)
         (void)ngtcp2_conn_open_bidi_stream(q->conn, &q->stream, NULL);
+    /* A stalled path must not hold up the one that replaced it. */
+    if (q->routed && q->blocked_len &&
+        route_id((struct sockaddr *)&q->blocked_peer) != q->route_current)
+        q->blocked_len = q->blocked_peer_len = q->blocked_has_dg = 0; /* recovered as a loss */
     if (q->blocked_len) {
         const struct sockaddr *bpeer = (!q->server && q->server_rebound)
                                            ? (const struct sockaddr *)&q->peer

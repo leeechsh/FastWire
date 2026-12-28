@@ -190,6 +190,18 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
       add_test(NAME session-${case} COMMAND test-session ${case})
       set_tests_properties(session-${case} PROPERTIES TIMEOUT 60)
     endforeach()
+    # They measure rates, so other tests must not take the processor.
+    set_tests_properties(session-rate session-datagrams PROPERTIES RUN_SERIAL ON)
+    # One connection that moves between two simulated paths.
+    add_executable(test-path-switch tests/test_path_switch.c src/session.c src/session_key.c)
+    target_compile_definitions(test-path-switch PRIVATE FASTP2P_STATIC)
+    target_link_libraries(test-path-switch PRIVATE fastp2p_quic Threads::Threads)
+    target_include_directories(test-path-switch PRIVATE include src common)
+    foreach(case planned planned-tcp blackhole blackhole-tcp client-cut server-cut dead-candidate
+                 outage-3 outage-14 flapping old-id removed forged)
+      add_test(NAME path-${case} COMMAND test-path-switch ${case})
+      set_tests_properties(path-${case} PROPERTIES TIMEOUT 60)
+    endforeach()
   endif()
   # The subnet proxy packet engine is portable, even without a Wintun adapter.
   add_executable(test-sdwan-proxy tests/test_sdwan_proxy.c src/sdwan_proxy_core.c)
