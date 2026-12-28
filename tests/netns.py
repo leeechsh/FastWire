@@ -59,7 +59,10 @@ class World:
             self.at(nat, "sysctl -qw net.ipv4.ip_forward=1")
             self.at(nat, f"ip route add default via 11.0.{i}.1")
             self.at(nat, "iptables -w 10 -t nat -A POSTROUTING -o wan -j MASQUERADE")
-            self.at(nat, "iptables -w 10 -A FORWARD -i wan -m conntrack --ctstate NEW -j DROP")
+            # As routers do. A stray packet that is let in takes the port: what
+            # comes from inside then gets another one.
+            for chain in ("FORWARD", "INPUT"):
+                self.at(nat, f"iptables -w 10 -A {chain} -i wan -m conntrack --ctstate NEW -j DROP")
             # Not every kernel has it. The rest works without a delay too.
             self.at("hub", f"tc qdisc add dev wan{i} root netem delay 20ms", check=False)
         self.at("alpha", "ip route add default via 10.1.0.1")

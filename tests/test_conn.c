@@ -817,7 +817,8 @@ static void refused(int middle) {
     WAIT(A.e.ended && B.e.ended, 12000);
     printf("  %s: \"%s\" and \"%s\"\n", middle ? "middle" : "other secret", A.e.why, B.e.why);
     CHECK(A.e.code == FASTP2P_EKEY || B.e.code == FASTP2P_EKEY);
-    CHECK(state(sa) == FASTP2P_SESSION_CLOSED && info(sa).close_code == A.e.code);
+    WAIT(state(sa) == FASTP2P_SESSION_CLOSED, 2000); /* told after the end itself */
+    CHECK(info(sa).close_code == A.e.code);
     CHECK(fastp2p_listener_next(l, 200, &sb) == FASTP2P_ETIMEDOUT);
     fastp2p_listener_release(l);
     if (middle) {
