@@ -422,6 +422,26 @@ static void tcp_case(void) {
     printf("tcp: %u connections and 40 MB in %.1f s\n", N, (double)(us() - start) / 1e6);
     all_down();
 }
+/* One connection uses a fast line although the peer is far away. */
+static void far_case(void) {
+    all_up(50, 300); /* it carries about two thirds of that */
+    uint16_t port = rule_add(FP_FORWARD_TCP, "127.0.0.1", tcp_server(), false);
+    ends_run();
+    double rate[2];
+    for (int up = 0; up < 2; ++up) {
+        static job j;
+        const uint64_t warm = 40000000, all = 200000000;
+        job_start(&j, port, up ? all : 0, up ? 0 : all, false, 7);
+        _Atomic uint64_t *done = up ? &j.out.done : &j.in.done;
+        WAIT(*done >= warm, 20000);
+        uint64_t start = us();
+        CHECK(job_end(&j));
+        rate[up] = (double)(all - warm) * 8 / (double)(us() - start);
+    }
+    printf("far: %.0f Mbit/s down, %.0f up, of 300 with 100 ms\n", rate[0], rate[1]);
+    CHECK(rate[0] > 110 && rate[1] > 110); /* 1 MB under way would be 80 at most */
+    all_down();
+}
 /* A program that does not read stops its sender, and nobody else. */
 static void stalled_case(void) {
     all_up(2, 0);
@@ -992,7 +1012,7 @@ int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         {"tcp", tcp_case}, {"stalled", stalled_case}, {"socks", socks_case}, {"offline", offline_case}, {"udp", udp_case},
         {"limits", limits_case}, {"path", path_case}, {"quiet", quiet_case}, {"relay", relay_case}, {"rules", rules_case},
-        {"sharing", sharing_case},
+        {"sharing", sharing_case}, {"far", far_case},
     };
     signal(SIGPIPE, SIG_IGN);
     struct rlimit files; /* both ends and all programs are in this process */

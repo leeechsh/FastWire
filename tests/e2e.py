@@ -81,6 +81,50 @@ def transfer(port, size):
             size -= len(data)
 
 
+def sink():
+    """Takes all, as fast as this process can."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def swallow(c):
+        while c.recv(1 << 20):
+            pass
+
+    def serve():
+        while True:
+            threading.Thread(target=swallow, args=(server.accept()[0],), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
+
+
+def busy(full, small):
+    """One connection sends without a pause. Another, and new ones, must not wait for it."""
+    data, stop, worst = bytes(1 << 20), time.time() + 2, [0, 0]
+    with socket.create_connection(("127.0.0.1", full), timeout=20) as c, \
+            socket.create_connection(("127.0.0.1", small), timeout=20) as old:
+
+        def push():
+            while time.time() < stop:
+                c.sendall(data)
+        sender = threading.Thread(target=push, daemon=True)
+        sender.start()
+        time.sleep(.3)
+        while time.time() < stop - .3:
+            for i in range(2):
+                begin = time.time()
+                one = old if i == 0 else socket.create_connection(("127.0.0.1", small), timeout=20)
+                one.sendall(b"?")
+                if one.recv(1) != b"?":
+                    raise OSError("a wrong answer")
+                worst[i] = max(worst[i], time.time() - begin)
+                if i:
+                    one.close()
+            time.sleep(.02)
+        sender.join()
+    if max(worst) > .5:
+        raise SystemExit(f"FAIL while one connection was busy, another waited {worst[0]:.2f} s and a new one {worst[1]:.2f} s")
+    return max(worst)
+
+
 def udp_echo():
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
@@ -230,7 +274,7 @@ class Bench:
 
 
 def forwards(b):
-    target, ports, udp, socks = echo(), {"tcp": free_port(), "quic": free_port()}, free_port(), free_port()
+    target, ports, udp, socks, full = echo(), {"tcp": free_port(), "quic": free_port()}, free_port(), free_port(), free_port()
 
     def exercise(label):
         for transport, port in ports.items():
@@ -252,13 +296,14 @@ def forwards(b):
     b.start(NAMES[0], "call", NAMES[1], apps=[
         {"AppName": t, "Protocol": "tcp", "BindIP": "127.0.0.1", "SrcPort": p, "PeerNode": NAMES[1],
          "DstHost": "127.0.0.1", "DstPort": target, "UnderlayProtocol": t} for t, p in ports.items()] +
-        [rule(udp, udp_echo(), "udp")], socks5=[
+        [rule(udp, udp_echo(), "udp"), rule(full, sink())], socks5=[
             {"AppName": "socks", "BindIP": "127.0.0.1", "SrcPort": socks, "PeerNode": NAMES[1]}])
     b.until("sign-in", lambda: b.gateway.signed_in == 2)
     print("PASS both nodes signed in", flush=True)
     b.call(NAMES[0])
     print("PASS session with proven keys: stream and datagrams", flush=True)
     exercise("before a gateway restart")
+    print(f"PASS others go on while one connection is busy: {busy(full, ports['quic']) * 1000:.0f} ms at most", flush=True)
     b.restart_gateway()
     b.until("sign-in after a restart", lambda: b.gateway.signed_in == 2, 90)
     print("PASS both nodes signed in again", flush=True)

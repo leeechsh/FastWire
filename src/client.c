@@ -907,6 +907,7 @@ struct fastp2p_client {
     bool embedded;
     fp_session_hub *hub;
     fp_forwards *forwards;
+    uint64_t forwards_polled;
     fp_mesh *mesh;
     fp_services services;
     fp_peers *peers; /* connections that carry the sessions */
@@ -28528,6 +28529,16 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         }
 #endif
         service_gateway(c);
+    } else if (now - c->forwards_polled >= MS / 2) {
+        /* While one connection keeps this thread busy, the others and new ones
+         * would never be heard. */
+        struct curl_waitfd fds[FP_FORWARD_WAITS];
+        unsigned count = fp_forwards_waits(c->forwards, fds, FP_FORWARD_WAITS);
+        c->forwards_polled = now;
+        if (count) {
+            curl_multi_poll(c->multi, fds, count, 0, NULL);
+            fp_forwards_ready(c->forwards, fds, count);
+        }
     }
     uint64_t elapsed = mono() - step_start;
     if (setup_yield(c, may_block && !subburst_sleep_ns && !c->sdwan_more &&

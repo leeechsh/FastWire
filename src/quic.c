@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "quic.h"
+#include "policer.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -11,7 +12,7 @@
 #include <openssl/ssl.h>
 #include <openssl/rand.h>
 
-#define CONNECTION_WINDOW (4u * 1024u * 1024u)
+#define CONNECTION_WINDOW (16u * 1024u * 1024u)
 #define OPQ_MTU_DEFAULT 1380u
 #define OPQ_MTU_FALLBACK 1200u
 #define DATAGRAM_HEAD 44u /* what a packet needs around one datagram */
@@ -65,6 +66,8 @@ struct opq {
     struct rate_sample { uint64_t at, delivered, waited; } rate[OPQ_RATE_SLOTS];
     unsigned rate_count;
     uint64_t waited_ns, wait_since; /* data was ready, but could not be sent */
+    fp_policer policer;
+    uint64_t hold_until;
     /* To ngtcp2 every path is a pair of made-up addresses. Packets leave
      * through its callback: no socket belongs to the connection. */
     struct opq_route { opq_path path; uint64_t used; } routes[OPQ_ROUTES];
@@ -325,6 +328,7 @@ static void route_sync(opq *q) {
     q->tx_mtu = OPQ_MTU_FALLBACK;
     q->mtu_probe_at = 0;
     q->big_dg_since = 0;
+    fp_policer_moved(&q->policer, now_ns());
 }
 static int path_validated(ngtcp2_conn *conn, uint32_t flags, const ngtcp2_path *path,
                           const ngtcp2_path *old, ngtcp2_path_validation_result res, void *user) {
@@ -667,12 +671,24 @@ static void measure_rate(const opq *q, uint64_t now, opq_stats *out) {
     out->delivery_bps = (uint64_t)((double)(end.delivered - from.delivered) * 8e9 / (double)span);
     out->waiting_percent = (unsigned)((end.waited - from.waited) * 100 / span);
 }
+static void look_at_policer(opq *q, uint64_t now) {
+    ngtcp2_conn_info i = {0};
+    ngtcp2_conn_get_conn_info(q->conn, &i);
+    if (!q->ready || i.latest_rtt == UINT64_MAX)
+        return;
+    /* Each acknowledgement brings a new round-trip time. What is neither in
+     * flight nor lost will not do: that also grows with probes. */
+    fp_policer_look(&q->policer, &(fp_policer_sample){.sent = i.pkt_sent, .lost = i.pkt_lost,
+                    .flying = i.bytes_in_flight / OPQ_MTU_FALLBACK, .acked = i.latest_rtt, .rtt = i.smoothed_rtt}, now);
+}
 static int flush_packets(opq *q) {
     q->more_tx = 0;
     if (!q->conn)
         return 0;
     uint64_t now = now_ns();
     sample_rate(q, now);
+    look_at_policer(q, now);
+    q->hold_until = 0;
     uint64_t due = ngtcp2_conn_get_expiry(q->conn);
     if (due <= now) {
         uint64_t pto = ngtcp2_conn_get_pto(q->conn);
@@ -711,6 +727,12 @@ static int flush_packets(opq *q) {
         opq_item item = {0};
         op_ssize taken = -1;
         bool picked = session && q->ops->pick(q->ops_user, &item, opq_max_datagram(q));
+        if (picked && !fp_policer_room(&q->policer, now, &q->hold_until)) {
+            q->ops->sent(q->ops_user, &item, -1, 0);
+            session = false;
+            q->wait_since = now;
+            continue;
+        }
         if (picked) {
             ngtcp2_vec vecs[OPQ_ITEM_VECS];
             for (unsigned k = 0; k < item.count; ++k)
@@ -757,6 +779,7 @@ static int flush_packets(opq *q) {
         }
         uint32_t to = packet_route(q, &path.path);
         route_sync(q);
+        fp_policer_sent(&q->policer);
         int rv = send_packet_to(q, to, q->blocked_packet, (size_t)n);
         /* Too big for the interface: offer it again at the lower limit. */
         if (picked && item.datagram)
@@ -779,7 +802,8 @@ int opq_has_more_tx(const opq *q) {
 uint64_t opq_expiry(const opq *q) {
     if (!q || !q->conn || q->failed)
         return UINT64_MAX;
-    return ngtcp2_conn_get_expiry(q->conn);
+    uint64_t at = ngtcp2_conn_get_expiry(q->conn);
+    return q->hold_until && q->hold_until < at ? q->hold_until : at;
 }
 int opq_ready(const opq *q) {
     return q && q->ready;
@@ -836,6 +860,13 @@ int opq_get_stats(const opq *q, opq_stats *out) {
     };
     measure_rate(q, now_ns(), out);
     return 0;
+}
+void opq_get_pace(const opq *q, uint64_t *rtt_ns, uint64_t *window) {
+    ngtcp2_conn_info info = {0};
+    if (q && q->conn)
+        ngtcp2_conn_get_conn_info(q->conn, &info);
+    *rtt_ns = info.latest_rtt && info.latest_rtt != UINT64_MAX ? info.smoothed_rtt : 0;
+    *window = info.cwnd;
 }
 int opq_export(const opq *q, const char *label, uint8_t *out, size_t size) {
     return q && q->tls && q->ready && !q->failed &&

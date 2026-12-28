@@ -64,6 +64,8 @@ typedef struct {
     unsigned waiting_percent;
 } opq_stats;
 int opq_get_stats(const opq *q, opq_stats *out);
+/* The round trip, 0 if unknown, and how many bytes may be under way. */
+void opq_get_pace(const opq *q, uint64_t *rtt_ns, uint64_t *window);
 /* TLS exporter value, equal on both ends of this connection only. */
 int opq_export(const opq *q, const char *label, uint8_t *out, size_t size);
 /* A connection runs over several opaque packet paths, with no socket of its own.

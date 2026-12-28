@@ -11,9 +11,12 @@
 #define MS 1000000ull
 #define NS 1000000000ull
 /* Stream bytes that wait for the peer, per flow. It hands them on as fast as
- * its program reads, so a slow one stops only its own sender. */
+ * its program reads, so a slow one stops only its own sender. Both ends allow
+ * more where so much is under way: the sender as the congestion window grows,
+ * the receiver when a program reads half a window in two round trips. */
 #define HOLD_MAX (1024u * 1024u)
-#define HOLD_ALL (64u * 1024u * 1024u) /* beyond, every flow gets HOLD_MIN */
+#define WIDE_MAX (4u * 1024u * 1024u)
+#define HOLD_ALL (64u * 1024u * 1024u) /* beyond, every flow gets HOLD_MIN, and no window grows */
 #define HOLD_MIN (64u * 1024u)
 #define CREDIT_STEP (128u * 1024u)
 #define READ_SIZE 16384u
@@ -103,6 +106,8 @@ struct strm {
     uint64_t sent, head_end; /* sending: bytes taken, and how many are not payload */
     uint8_t head[CTL_MAX];   /* receiving: header or message */
     size_t have, credit;
+    size_t window, eaten; /* receiving: what the peer may send ahead */
+    uint64_t eaten_since;
     uint8_t kind;
 };
 struct part {
@@ -116,7 +121,7 @@ struct part {
     flow *ids[64];
     uint32_t next_id;
     dqueue early;
-    uint64_t used;
+    uint64_t used, rtt, window; /* of the connection */
     bool again, recovering, relay_ok;
     uint8_t frame[1500];
 };
@@ -176,7 +181,7 @@ struct fp_forwards {
     part *parts;
     flow *flows, *sources[256];
     unsigned flow_count;
-    size_t held;
+    size_t held, widened;
     bool serve, stopping;
     fp_lookup_fn resolve;
     void (*note)(void *, uint64_t, int, const char *);
@@ -792,7 +797,10 @@ static unsigned exit_begin(part *p, strm *in, uint32_t id, const char *host, uin
 }
 
 /* ---- a local TCP connection ---- */
-static size_t hold_limit(const fp_forwards *f) { return f->held > HOLD_ALL ? HOLD_MIN : HOLD_MAX; }
+static size_t hold_limit(const fp_forwards *f, const flow *fl) {
+    uint64_t wide = HOLD_MAX + (fl->part ? fl->part->window : 0);
+    return f->held > HOLD_ALL ? HOLD_MIN : wide < WIDE_MAX ? (size_t)wide : WIDE_MAX;
+}
 static bool wants_read(const fp_forwards *f, const flow *fl) {
     if (fl->udp)
         return fl->exit && fl->state == RUNNING;
@@ -803,7 +811,7 @@ static bool wants_read(const fp_forwards *f, const flow *fl) {
     case WAITING:
     case OPENING:
     case RUNNING:
-        return !fl->read_eof && !fl->out_dead && fl->out && fp_out_held(&fl->out->out) < hold_limit(f);
+        return !fl->read_eof && !fl->out_dead && fl->out && fp_out_held(&fl->out->out) < hold_limit(f, fl);
     default:
         return false;
     }
@@ -1195,10 +1203,12 @@ static void flow_step(fp_forwards *f, flow *fl, uint64_t now) {
     }
 }
 void fp_forwards_step(fp_forwards *f, uint64_t now) {
-    f->held = 0;
+    f->held = f->widened = 0;
     for (part *p = f->parts; p; p = p->next)
-        for (strm *t = p->streams; t; t = t->next)
+        for (strm *t = p->streams; t; t = t->next) {
             f->held += fp_out_held(&t->out);
+            f->widened += t->window > OPQ_UNI_WINDOW ? t->window - OPQ_UNI_WINDOW : 0;
+        }
     for (rule *r = f->rules; r; r = r->next) {
         if (r->fd < 0)
             continue;
@@ -1423,6 +1433,21 @@ static bool best_part(const part *p, bool direct_only) {
         o = o->next;
     return o == p && usable(p, direct_only);
 }
+/* How much more the peer may send ahead, now that the program read so much. */
+static size_t widen(part *p, strm *t, size_t read, uint64_t now) {
+    if (!t->window)
+        t->window = OPQ_UNI_WINDOW;
+    t->eaten += read;
+    if (t->eaten < t->window / 2)
+        return 0;
+    size_t more = p->rtt && now - t->eaten_since < 2 * p->rtt && t->window < WIDE_MAX && p->f->widened < HOLD_ALL
+                      ? t->window : 0;
+    t->window += more;
+    p->f->widened += more;
+    t->eaten = 0;
+    t->eaten_since = now;
+    return more;
+}
 static void on_service(void *user, uint64_t now) {
     part *p = user;
     fp_forwards *f = p->f;
@@ -1466,6 +1491,7 @@ static void on_service(void *user, uint64_t now) {
             fl->deadline = now + ANSWER_LIMIT;
         }
     }
+    opq_get_pace(q, &p->rtt, &p->window);
     for (strm *t = p->streams, *next; t; t = next) {
         next = t->next;
         if (t->sid < 0 && (t->abort || !strm_open(p, t))) {
@@ -1480,7 +1506,7 @@ static void on_service(void *user, uint64_t now) {
         } else if (t->incoming) {
             size_t due = t->credit + (t->flow ? t->flow->credit : 0);
             if (due >= CREDIT_STEP) {
-                opq_stream_credit(q, t->sid, due);
+                opq_stream_credit(q, t->sid, due + widen(p, t, due, now));
                 t->credit = 0;
                 if (t->flow)
                     t->flow->credit = 0;
@@ -1650,7 +1676,7 @@ static int on_data(void *user, void *ctx, const uint8_t *data, size_t size, int 
         return 0;
     if (size) {
         fl->activity = mono();
-        if (!fl->write_dead && op_buffer_add(&fl->tx, data, size, 2 * HOLD_MAX))
+        if (!fl->write_dead && op_buffer_add(&fl->tx, data, size, WIDE_MAX + HOLD_MAX))
             fl->broken = true;
     }
     if (fin)
