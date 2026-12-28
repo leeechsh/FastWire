@@ -6,7 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#define TOTAL (3u * 1024u * 1024u)
+#define TOTAL (12u * 1024u * 1024u) /* more than the buffers of a kernel hold */
 enum { STEPS = 50, WAIT_MS = 10 };
 
 static uint8_t pattern(size_t at) { return (uint8_t)(at * 31u + (at >> 13)); }

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import http.client
 import json
+import secrets
 import socket
 import ssl
 import struct
@@ -44,6 +45,7 @@ class Client:
         self.name, self.stream, self.sock = name, stream, sock
         self.address = sock.getpeername()[0]
         self.report, self.lock = {}, threading.Lock()
+        self.meets = False
 
     def frames(self):
         """Yield (opcode, payload) of whole messages."""
@@ -128,10 +130,18 @@ class Gateway:
     """Answers on `host` until stop(). `online` holds the signed-in clients.
 
     edit(sub, body) may change a punch message, like a peer or a network that
-    differs from this computer. None drops it."""
+    differs from this computer. None drops it. sub is 1 for what the end that
+    leads says, and 2 for the answer. knows_meetings: False for an old gateway.
+
+    A rendezvous is described in docs/rendezvous.zh-CN.md. meetings counts them."""
+
+    HOLD, LIFETIME, RECENT = 15, 30, 60
 
     def __init__(self, key, cert, token, port=0, host="127.0.0.1"):
         self.token, self.online, self.signed_in = token, {}, 0
+        self.knows_meetings, self.meetings, self.asked = True, 0, 0
+        self.last, self.live, self.held, self.left = time.time_ns(), {}, {}, {}
+        self.lock = threading.RLock()  # of what is about a rendezvous
         self.edit = lambda sub, body: body
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
@@ -175,8 +185,8 @@ class Gateway:
         except (OSError, ValueError, KeyError, struct.error):
             pass  # a bad or closed connection ends here; the test sees the client go offline
         finally:
-            if client and self.online.get(client.name) is client:
-                del self.online[client.name]
+            if client:
+                self.leave(client)
 
     def sign_in(self, stream, sock):
         method, path, _ = stream.readline(8192).decode("ascii").split()
@@ -193,9 +203,86 @@ class Gateway:
                      b"Sec-WebSocket-Accept: " + base64.b64encode(digest) + b"\r\n\r\n")
         stream.flush()
         client = Client(name, stream, sock)
-        self.online[name] = client
-        client.send(0, 0, {"protocol": "fastp2p2", "token": self.token, "error": 0})
+        client.meets = self.knows_meetings and query.get("rendezvous") == ["1"]
+        with self.lock:
+            old = self.online.get(name)
+            if old:
+                self.leave(old)
+            self.online[name] = client
+        client.send(0, 0, {"protocol": "fastp2p2", "token": self.token, "error": 0,
+                           **({"rendezvous": 1} if client.meets else {})})
         return client
+
+    def leave(self, client):
+        with self.lock:
+            if self.online.get(client.name) is client:
+                del self.online[client.name]
+                self.left[client.name] = time.monotonic()
+            for asker, peer in list(self.held):
+                if asker is client:
+                    self.held.pop((asker, peer)).cancel()
+            for number, (ends, asked, _) in list(self.live.items()):
+                if client in ends:
+                    del self.live[number]
+                    other = ends[1 - ends.index(client)]
+                    if other in asked:
+                        self.hold(other, client.name)
+
+    def hold(self, client, peer):
+        if (client, peer) not in self.held:
+            def give_up():
+                with self.lock:
+                    if self.held.pop((client, peer), None):
+                        self.tell(client, 3, {"peer": peer, "reason": "offline"})
+            self.held[client, peer] = threading.Timer(self.HOLD, give_up)
+            self.held[client, peer].daemon = True
+            self.held[client, peer].start()
+
+    @staticmethod
+    def tell(client, sub, body):
+        try:
+            client.send(8, sub, body)
+        except (OSError, ValueError):
+            pass  # its own thread notices
+
+    def about(self, client):
+        address = client.address
+        return {"peerNode": client.name, "families": 1, "hasIPv4": 1, "IPv4": address,
+                **({"lanIP": address} if address == "127.0.0.1" else {}), "online": 1}
+
+    def ask(self, client, name, seen=0):
+        with self.lock:
+            peer = self.online.get(name)
+            if not peer or not peer.report:
+                if peer or time.monotonic() - self.left.get(name, -self.RECENT) < self.RECENT:
+                    self.hold(client, name)
+                else:
+                    self.tell(client, 3, {"peer": name, "reason": "offline"})
+                return
+            if not peer.meets:
+                self.tell(client, 3, {"peer": name, "reason": "version"})
+                return
+            for number, (ends, asked, until) in list(self.live.items()):
+                if set(ends) == {client, peer}:
+                    if number > seen and time.monotonic() < until:
+                        asked.add(client)
+                        return
+                    del self.live[number]
+            self.last += 1
+            self.meetings += 1
+            self.live[self.last] = (client, peer), {client}, time.monotonic() + self.LIFETIME
+            secret = secrets.token_hex(32)
+            for to, other in ((peer, client), (client, peer)):
+                self.tell(to, 1, {"id": self.last, "peer": other.name, "primary": to is client,
+                                  "secret": secret, "about": self.about(other)})
+
+    def offer(self, client, body):
+        with self.lock:
+            ends = self.live.get(body["id"], ((), None, None))[0]
+        if client in ends:
+            body = self.edit(1 if client is ends[0] else 2, body)
+            if body is not None:
+                self.tell(ends[1 - ends.index(client)], 2, body)
 
     def message(self, client, data):
         size, main, sub = HEADER.unpack_from(data)
@@ -208,12 +295,20 @@ class Gateway:
             client.report = json.loads(body)
             client.send(6, 7, {})
             self.signed_in += 1
+            with self.lock:
+                for asker, peer in list(self.held):
+                    if peer == client.name:
+                        self.held.pop((asker, peer)).cancel()
+                        self.ask(asker, peer)
+        elif (main, sub) == (8, 0) and client.meets:
+            self.asked += 1
+            self.ask(client, json.loads(body)["peer"], json.loads(body).get("seen", 0))
+        elif (main, sub) == (8, 2) and client.meets:
+            self.offer(client, json.loads(body))
         elif (main, sub) == (7, 0):
             peer = json.loads(body)["peerNode"]
             if peer in self.online:
-                address = self.online[peer].address
-                client.send(7, 1, {"peerNode": peer, "families": 1, "hasIPv4": 1, "IPv4": address,
-                                   **({"lanIP": address} if address == "127.0.0.1" else {}), "online": 1})
+                client.send(7, 1, self.about(self.online[peer]))
             else:
                 client.send(3, 0, {"error": 1, "detail": "peer offline", "peer": peer})
         elif main == 3 and sub in ROUTED:

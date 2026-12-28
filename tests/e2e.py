@@ -216,38 +216,72 @@ def sessions(b):
     if "falling back to UDP hole punching" not in b.log(alpha):
         raise SystemExit("FAIL the closed port was not tried")
 
+    crossed = 0
     for edit, how in ((lambda sub, body: body, "straight"), (without_direct, "punched")):
         for _ in range(3):
             fresh()
             b.gateway.edit = edit
+            met, asked = b.gateway.meetings, b.gateway.asked
             took = b.call(alpha, bravo)
             made = [b.log(n).count("connecting directly") for n in NAMES]
-            if made != [1, 1]:
-                raise SystemExit(f"FAIL both at once made {made} connections")
+            if made != [1, 1] or b.gateway.meetings != met + 1:
+                raise SystemExit(f"FAIL both at once made {made} connections in {b.gateway.meetings - met} rendezvous")
+            crossed += b.gateway.asked == asked + 2
             print(f"PASS both at once, {how}: {took} ms", flush=True)
 
-    # Peers with another engine. The first knows nothing of it, the second more.
-    for edit, advice in ((lambda sub, body: {k: v for k, v in body.items() if k != "link"}, "update the peer device"),
-                         (lambda sub, body: {**body, "link": {**body["link"], "version": 2}}, "update this device")):
-        fresh()
-        b.gateway.edit = lambda sub, body, edit=edit: edit(sub, body) if sub == 2 else body
-        b.processes[alpha].stdin.write(b"\n")
-        b.processes[alpha].stdin.flush()
-        p = b.processes.pop(alpha)
-        p.wait(20)
-        if advice not in b.out(alpha):
-            raise SystemExit("FAIL wrong answer: " + b.out(alpha))
-        print("PASS " + advice, flush=True)
+    if not crossed:
+        raise SystemExit("FAIL their requests never crossed, so this proves nothing")
+
+    # Away for a moment: the caller waits, and it goes on once the peer is back.
     fresh()
-    # What it reads as its own version is one more than ours.
-    b.gateway.edit = lambda sub, body: {**body, "link": {"version": body["link"]["version"] + (1 if sub == 1 else -1)}}
+    b.kill(bravo)
+    b.until("the end of the peer", lambda: bravo not in b.gateway.online)
+    met = b.gateway.meetings
     b.processes[alpha].stdin.write(b"\n")
     b.processes[alpha].stdin.flush()
-    p = b.processes.pop(alpha)
-    p.wait(20)
-    if "update the peer device" not in b.out(alpha) or "tunnel created" in b.log(bravo):
-        raise SystemExit("FAIL a request of a later engine was accepted")
-    print("PASS a request of a later engine is turned down", flush=True)
+    time.sleep(5)
+    b.start(bravo, "answer")
+    b.until("a session with a peer that was away", lambda: "session passed" in b.out(alpha), 5)
+    took = int(re.findall(r"open after (\d+)", b.out(alpha))[-1])
+    if b.gateway.meetings != met + 1:
+        raise SystemExit("FAIL it took more than one rendezvous")
+    print(f"PASS the peer was away for 5 s: {took} ms", flush=True)
+
+    def refused(why, what):
+        b.processes[alpha].stdin.write(b"\n")
+        b.processes[alpha].stdin.flush()
+        b.processes.pop(alpha).wait(20)
+        if why not in b.out(alpha):
+            raise SystemExit("FAIL wrong answer: " + b.out(alpha))
+        print("PASS " + what, flush=True)
+
+    # Never seen, an old gateway, and an old engine that does not know a rendezvous.
+    b.close()
+    b.gateway.signed_in = 0
+    b.start(alpha, "call", "testNobody")
+    b.until("sign-in", lambda: b.gateway.signed_in == 1)
+    refused("peer offline", "a peer that was never here is offline at once")
+    b.gateway.knows_meetings = False
+    fresh()
+    refused("update the gateway", "an old gateway is told apart")
+    b.close()
+    b.gateway.signed_in = 0
+    b.start(bravo, "answer")
+    b.until("sign-in", lambda: b.gateway.signed_in == 1)
+    b.gateway.knows_meetings = True
+    b.start(alpha, "call", bravo)
+    b.until("sign-in", lambda: b.gateway.signed_in == 2)
+    refused("update the peer device", "a peer without rendezvous is told apart")
+
+    # Engines whose sessions differ. Each reads the version of the other as one
+    # more or one less than its own.
+    for by, advice in (((-1, 1), "update this device"), ((1, -1), "update the peer device")):
+        fresh()
+        b.gateway.edit = lambda sub, body, by=by: {
+            **body, "link": {**body["link"], "version": body["link"]["version"] + by[sub - 1]}}
+        refused(advice, "sessions of another version: " + advice)
+        if "punch udppunch" in b.log(bravo):
+            raise SystemExit("FAIL a request of another version was accepted")
 
 
 class Network:
@@ -406,14 +440,14 @@ def recovery(first):
         return run
 
     def deaf(b, between):
-        between.lose = 2  # one from each end, or two of the same
+        between.lose = 1
         between.forget_paths()
 
     cases = {  # what happens, and how long the session may then stand still in all
         "everything down for 3 s": (outage(3), 6),
         "everything down for 10 s": (outage(10), 14),
         "the path is lost": (lambda b, between: between.forget_paths(), 8),
-        "the path is lost, and the first requests too": (deaf, 14),
+        "the path is lost, and the first offer too": (deaf, 14),
         "the caller moves to another network": (moves(alpha), 12),
         "the other one moves to another network": (moves(bravo), 12),
         "both move to another network": (moves(alpha, bravo), 13),
