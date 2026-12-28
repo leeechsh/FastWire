@@ -19,10 +19,16 @@ Each pair makes `count` calls in both directions with each engine, in turns, so
 that both meet the same network. Every call is a new process with a new name and
 key. Devices in `only_answer` make no calls.
 
-`"engines": ["new"]` leaves the old one out.
+`"engines": ["new"]` leaves the old one out; other names work too, for
+test-realnet-NAME. `"stamp"` fixes the middle of the node names,
+rn<stamp>-<engine>-<a>-<b>-<number> and rn<stamp>-<engine>-<a>-ans, for a gateway
+that must know them beforehand. A gateway that remembers keys takes each stamp
+once only, and may admit new names after some seconds. `"site_ca"` is a PEM file
+for relay sites.
 
 `keep` > 0 instead cuts the addresses of a session that often, with the new
 engine only, and times its recovery. It needs cut.so in `dir`, see tests/cut.c.
+`"send": ["media", 12, 6000]` or `["bulk", 10]` measures what a session carries.
 """
 import json
 from pathlib import Path
@@ -50,7 +56,7 @@ class Device:
     def script(self, engine, node, arguments, before=""):
         """Make the configuration of this node, run, and remove it."""
         return (f"umask 077; cd {shlex.quote(self.dir)} && sed s/@NODE@/{node}/ rn.json > {node}.json && "
-                f"{{ {before} ./test-realnet-{engine} {node}.json rn.pem {arguments}; }}")
+                f"{{ FASTPEER_SITE_CA=rn-site.pem {before} ./test-realnet-{engine} {node}.json rn.pem {arguments}; }}")
 
 
 def lines(text):
@@ -60,8 +66,11 @@ def lines(text):
             value = json.loads(line)
             if "back" in value:
                 found.setdefault("back", []).append(value["back"])
+                found.setdefault("over", []).append(value.get("over"))
                 if value["back"] is None:
                     found["lost"] = value
+            elif "direct_again" in value:
+                found.setdefault("direct_again", []).append(value["direct_again"])
             else:
                 found.update(value)
     return found
@@ -78,7 +87,7 @@ def main():
               "apps": []}
     ca = Path(plan["ca"]).read_text()
     used = {n for r in plan["rounds"] for pair in r for n in pair}
-    stamp = f"{int(time.time()) % 100000:05d}"
+    stamp = plan.get("stamp") or f"{int(time.time()) % 100000:05d}"
     engines = plan.get("engines") or (ENGINES[1:] if plan.get("keep") else ENGINES)
     answerers, results, lock = [], [], threading.Lock()
 
@@ -88,10 +97,13 @@ def main():
         if plan.get("keep"):
             arguments = f"keep {answerer(b, engine)} {plan['keep']}"
             before = f"CUT_KEEP={host} LD_PRELOAD=./cut.so DYLD_INSERT_LIBRARIES=./cut.so"
+        if plan.get("send"):
+            what, *numbers = plan["send"]
+            arguments = " ".join(map(str, (what, answerer(b, engine), *numbers)))
         script = a.script(engine, node, arguments, before) + f"; rm -f {node}.json"
         try:
             p = subprocess.run(a.command(script), capture_output=True, text=True, errors="replace",
-                               stdin=subprocess.DEVNULL, timeout=90 + 25 * plan.get("keep", 0))
+                               stdin=subprocess.DEVNULL, timeout=90 + 80 * plan.get("keep", 0))
             result, log = lines(p.stdout), p.stderr
         except subprocess.TimeoutExpired as e:
             result, log = {"stuck": True}, (e.stderr or b"").decode(errors="replace")
@@ -118,6 +130,7 @@ def main():
         for n in used:
             devices[n].put("rn.json", json.dumps(config))
             devices[n].put("rn.pem", ca)
+            devices[n].put("rn-site.pem", Path(plan.get("site_ca") or plan["ca"]).read_text())
             for engine in engines:
                 node = answerer(devices[n], engine)
                 # Ends when this script does, also if that is killed.
@@ -141,7 +154,7 @@ def main():
             for engine in engines:
                 log = subprocess.run(d.command(f"cat {d.dir}/{answerer(d, engine)}.log"), capture_output=True).stdout
                 (out / f"{answerer(d, engine)}.log").write_bytes(log)
-            subprocess.run(d.command(f"cd {shlex.quote(d.dir)} && rm -f rn.json rn.pem rn{stamp}-*"))
+            subprocess.run(d.command(f"cd {shlex.quote(d.dir)} && rm -f rn.json rn.pem rn-site.pem rn{stamp}-*"))
     report(results)
 
 
@@ -155,10 +168,17 @@ def report(results):
         if took:
             text += (f", ms median {middle(took)}, worst {max(took)}, path {sorted({r['path'] for r in mine if 'path' in r})}"
                      f", rtt {middle([r['rtt'] for r in mine if 'rtt' in r])}")
+        direct = [r.get("direct", r["open"]) for r in mine if r.get("open") is not None and "path" in r]
+        if any("direct" in r for r in mine):
+            ok = [d for d in direct if d is not None]
+            text += f"; direct {len(ok)}/{len(direct)}, ms median {middle(ok)}, worst {max(ok, default=None)}"
         back = [b for r in mine for b in r.get("back", ())]
         if back:
             ok = [b for b in back if b is not None]
             text += f"; back {len(ok)}/{len(back)}, ms median {middle(ok)}, worst {max(ok, default=None)}"
+            over = [o for r in mine for o in r.get("over", ())]
+            later = [d for r in mine for d in r.get("direct_again", ())]
+            text += f", over a relay {over.count(4)}, direct again after {later}"
         print(text)
 
 
