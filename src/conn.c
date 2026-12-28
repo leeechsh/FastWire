@@ -33,8 +33,8 @@ typedef struct {
 
 struct fp_conn {
     opq *q;
-    fp_session_hub *hub;
-    fp_session_link *link; /* once the handshake proved the peer */
+    const fp_services *services;
+    fp_link *link; /* once the handshake proved the peer */
     fp_pathset paths;
     slot slots[FP_PATHSET_MAX];
     bool client, ready, ended;
@@ -151,11 +151,11 @@ void fp_conn_free(fp_conn *c) {
     free(c);
 }
 
-/* Another attempt would end the same way, so waiting sessions end too. */
+/* Another attempt would end the same way, so whoever waits gives up too. */
 static int unproven(fp_conn *c) {
     const char *reason = opq_refused(c->q) == OPQ_PEER_REFUSED ? "the peer has another device key"
                                                               : "the peer expects another device key from us";
-    fp_hub_fail(c->hub, c->peer, FASTP2P_EKEY, reason);
+    fp_services_fail(c->services, c->peer, FASTP2P_EKEY, reason);
     finish(c, FASTP2P_EKEY, reason, false);
     return -1;
 }
@@ -186,7 +186,7 @@ static uint32_t take(fp_conn *c, const fp_carrier *k, uint64_t rtt, uint64_t now
     return 0;
 }
 fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
-    if (!o || !o->hub || !o->key || !o->peer_key || !o->secret || !o->self || !o->peer || strlen(o->self) >= 32 || strlen(o->peer) >= 32 ||
+    if (!o || !o->services || !o->key || !o->peer_key || !o->secret || !o->self || !o->peer || strlen(o->self) >= 32 || strlen(o->peer) >= 32 ||
         !usable(&o->first))
         return NULL;
     static const char label[] = "FastWire connection id";
@@ -199,7 +199,7 @@ fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
     for (unsigned i = 0; i < 8; ++i)
         c->id = c->id << 8 | id[i];
     c->id += !c->id;
-    c->hub = o->hub;
+    c->services = o->services;
     c->client = o->client;
     strcpy(c->self, o->self);
     strcpy(c->peer, o->peer);
@@ -324,20 +324,21 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
     if (opq_step(c->q))
         return opq_refused(c->q) ? unproven(c) : ended(c, FASTP2P_EUNREACH, opq_error(c->q));
     if (!c->ready && opq_ready(c->q)) {
-        if (!start(c) || !(c->link = fp_link_new(c->hub, c->q, c->self, c->peer, c->peer_key, !c->client)))
+        if (!start(c) || !(c->link = fp_link_new(c->services, c->q, c->self, c->peer, c->peer_key, !c->client)))
             return ended(c, FASTP2P_ENOMEM, "out of memory");
     } else if (!c->link && now >= c->setup_by) {
         return ended(c, FASTP2P_EUNREACH, "the connection was not set up in time");
     }
     if (c->link) {
-        bool busy = fp_link_busy(c->link);
+        uint64_t grace;
+        bool busy = fp_link_busy(c->link, &grace, now);
         if (busy)
             c->idle_since = now;
         else if (now - c->idle_since >= (c->client ? IDLE_TIME : IDLE_SERVER))
             return ended(c, 0, "idle");
         if (busy != c->paths.busy)
             fp_pathset_busy(&c->paths, busy, now);
-        fp_pathset_grace(&c->paths, fp_link_grace(c->link));
+        fp_pathset_grace(&c->paths, grace);
         act(c, now);
         const opq_path *at = opq_path_current(c->q);
         if (at && at->user) {
@@ -346,7 +347,7 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
             c->route = s->handle;
         }
         fp_pathset_status st = fp_pathset_get(&c->paths, now);
-        fp_link_recover(c->link, st.state != FP_PATHSET_UP, st.silent);
+        fp_link_recover(c->link, st.state != FP_PATHSET_UP, st.silent, now);
         if (st.state == FP_PATHSET_LOST)
             return ended(c, FASTP2P_EUNREACH, "the connection was lost");
         fp_link_service(c->link, c->kind, c->route, now);

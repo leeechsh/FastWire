@@ -81,10 +81,11 @@ static void *path_run(void *arg) {
 /* ---- one end ---- */
 typedef struct {
     fp_session_hub *hub;
+    fp_services services;
     const char *peer;
     int server, fd, wake[2];
     opq *q;
-    fp_session_link *link;
+    fp_link *link;
     bool old; /* behaves like a client without sessions */
     _Atomic int stop, lost, ready;
     uint8_t exported[32];
@@ -117,7 +118,7 @@ static void *end_run(void *arg) {
             } else if (opq_ready(e->q)) {
                 if (!e->link && !e->old) {
                     CHECK(!opq_export(e->q, "EXPORTER-FastPeer-session", e->exported, 32));
-                    CHECK(e->link = fp_link_new(e->hub, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, told, e->server));
+                    CHECK(e->link = fp_link_new(&e->services, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, told, e->server));
                 }
                 e->ready = 1;
                 if (e->link)
@@ -155,6 +156,7 @@ static void end_up(end *e, int server, const struct sockaddr_in *peer) {
     fcntl(e->wake[0], F_SETFL, O_NONBLOCK);
     fcntl(e->wake[1], F_SETFL, O_NONBLOCK);
     CHECK(e->hub = fp_hub_new(end_wake, e));
+    fp_services_add(&e->services, fp_hub_ops(), e->hub);
     if (seed) {
         EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const uint8_t *)seed, 32);
         EQ(fp_hub_set_key(e->hub, key), 0);

@@ -1,10 +1,11 @@
 #ifndef FP_CONN_H
 #define FP_CONN_H
-#include "session.h"
+#include "link.h"
+#include <openssl/evp.h>
 
 /* The one connection to a peer. It owns the QUIC connection, chooses among
- * the carriers its owner finds, and serves the sessions. A carrier may die
- * and another take over: the connection and its sessions stay.
+ * the carriers its owner finds, and serves the link. A carrier may die and
+ * another take over: the connection and all its services stay.
  *
  * It opens no sockets and knows nothing about how a carrier was found. All
  * functions belong to the owner thread. None may be called from inside a
@@ -27,10 +28,10 @@ typedef struct {
 } fp_carrier;
 
 typedef struct {
-    fp_session_hub *hub;
+    const fp_services *services;
     const char *self, *peer; /* node names as the gateway knows them */
     /* The Ed25519 key of this device, and the public one that the peer must
-     * have. The handshake proves both, and no session is served before. */
+     * have. The handshake proves both, and no service is reached before. */
     EVP_PKEY *key;
     const uint8_t *peer_key;
     /* Both ends have the same. It only names the connection, see fp_conn_id().
@@ -66,7 +67,7 @@ bool fp_conn_more(const fp_conn *);
 void fp_conn_end(fp_conn *, int code, const char *reason, uint64_t now);
 
 typedef struct {
-    bool open;       /* the peer is proven, sessions are served. A server may still refuse us */
+    bool open;       /* the peer is proven, services are reached. A server may still refuse us */
     bool suspect;    /* no carrier answers: check the gateway connection too */
     bool seek;       /* find a new carrier, keep the old ones */
     bool recovering;

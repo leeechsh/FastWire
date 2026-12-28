@@ -3,7 +3,7 @@
 #include "conn.h"
 #include "relay.h"
 
-/* Everything between a punch and the sessions: it proves the addresses that
+/* Everything between a punch and the services: it proves the addresses that
  * punching found, keeps the sockets that work, and has one connection per
  * peer that uses them. Punching itself, and the gateway, are the client's.
  *
@@ -13,7 +13,7 @@
  * become carriers of the connection.
  *
  * Relay sites belong to the peer, not to a punch. They are ways too, open from
- * the first punch until some time after the last use. So a session need not
+ * the first punch until some time after the last use. So nobody need
  * wait for a direct path, and has another when that dies.
  *
  * All functions belong to the owner thread. Times are monotonic ns. */
@@ -21,7 +21,7 @@ typedef struct fp_peers fp_peers;
 typedef struct fp_attempt fp_attempt;
 
 typedef struct {
-    fp_session_hub *hub;
+    const fp_services *services;
     const char *self;            /* node name, may change while no peer exists */
     const op_socket *listeners;  /* one shared UDP socket per family, or -1 */
     void (*note)(void *user, uint64_t punch, const char *text);
@@ -51,7 +51,7 @@ void fp_peers_end(fp_peers *, int code, const char *reason, uint64_t now);
 /* Whether there is a connection, also one that is being set up or restored. */
 bool fp_peers_connected(const fp_peers *, const char *peer, uint64_t now);
 
-/* No path to a peer answers, though sessions use it: the gateway may be cut
+/* No path to a peer answers, though it is in use: the gateway may be cut
  * off as well. */
 bool fp_peers_cut(const fp_peers *, uint64_t now);
 /* A punch would help: the connection has not come back by itself, or it has
@@ -64,8 +64,8 @@ void fp_peers_moved(fp_peers *);
 /* All of these peers. cursor starts at 0. */
 bool fp_peers_next_seek(const fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
 
-/* key is the public one of the peer, who has to prove it before any session is
- * served. If we are connected to a device with another key under this name,
+/* key is the public one of the peer, who has to prove it before any service is
+ * reached. If we are connected to a device with another key under this name,
  * that connection ends. secret is new for each punch: only the two ends and the
  * gateway know it, and it tells which address belongs to the punch, not who is
  * there. The initiator becomes the client of a new connection. NULL: a punch

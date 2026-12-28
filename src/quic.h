@@ -7,7 +7,8 @@
 
 typedef struct opq opq;
 
-/* Session tags share the QUIC DATAGRAM space with little-endian tunnel frames. */
+/* The first byte of a datagram for a link is 0x10 to 0x1f. The others are the
+ * little-endian frames of the old tunnel. */
 #define OPQ_DG_WHOLE 0x10
 #define OPQ_DG_HALF 0x11
 #define OPQ_DIRECT_ID_LEN 8

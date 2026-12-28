@@ -93,7 +93,7 @@ set(FASTP2P_CORE_SOURCES
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
   core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/relay_udp.c src/conn.c
-  src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
+  src/client.c src/link.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
   if(NOT FASTP2P_WINTUN_RESOURCE)
@@ -183,7 +183,7 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
   add_test(NAME ip-sdk COMMAND test-ip-sdk)
   if(UNIX)
     # Two real QUIC endpoints with a simulated path between them.
-    add_executable(test-session tests/test_session.c src/session.c src/session_key.c)
+    add_executable(test-session tests/test_session.c src/link.c src/session.c src/session_key.c)
     target_compile_definitions(test-session PRIVATE FASTP2P_STATIC)
     target_link_libraries(test-session PRIVATE fastp2p_quic Threads::Threads)
     target_include_directories(test-session PRIVATE include src common)
@@ -194,7 +194,7 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
     # They measure rates, so other tests must not take the processor.
     set_tests_properties(session-rate session-datagrams PROPERTIES RUN_SERIAL ON)
     # One connection that moves between two simulated carriers.
-    add_executable(test-conn tests/test_conn.c src/session.c src/session_key.c core/pathset/fp_pathset.c)
+    add_executable(test-conn tests/test_conn.c src/link.c src/session.c src/session_key.c core/pathset/fp_pathset.c)
     target_compile_definitions(test-conn PRIVATE FASTP2P_STATIC)
     target_link_libraries(test-conn PRIVATE fastp2p_quic Threads::Threads)
     target_include_directories(test-conn PRIVATE include src common core/pathset)
@@ -210,7 +210,7 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
     add_test(NAME quic-path COMMAND test-quic-path)
     set_tests_properties(quic-path PROPERTIES TIMEOUT 60)
     # Punch proofs, and what follows a punch, over real sockets.
-    add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/conn.c src/session.c src/session_key.c
+    add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/conn.c src/link.c src/session.c src/session_key.c
                    src/secure.c src/wire.c core/pathset/fp_pathset.c)
     target_compile_definitions(test-punch PRIVATE FASTP2P_STATIC)
     target_link_libraries(test-punch PRIVATE fastp2p_quic ${FASTP2P_JSON_TARGET} Threads::Threads)

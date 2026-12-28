@@ -1464,7 +1464,8 @@ static void test_private_proof(void) {
             c[i]->listener[0] = c[i]->listener[1] = c[i]->udp_listener[0] = c[i]->udp_listener[1] = -1;
             strcpy(c[i]->node, names[i]);
             assert((c[i]->hub = fp_hub_new(client_sdwan_wakeup, c[i])));
-            fp_peers_options o = {.hub = c[i]->hub, .self = c[i]->node, .listeners = c[i]->udp_listener};
+            fp_services_add(&c[i]->services, fp_hub_ops(), c[i]->hub);
+            fp_peers_options o = {.services = &c[i]->services, .self = c[i]->node, .listeners = c[i]->udp_listener};
             assert((c[i]->peers = fp_peers_new(&o)));
             assert(!fp_peers_set_key(c[i]->peers, test_key('a' + i)));
             tunnel *t = &c[i]->tunnels[0];

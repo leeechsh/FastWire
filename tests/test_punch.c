@@ -2,6 +2,7 @@
 #include "peers.h"
 #include "keys.h"
 #include "proof.h"
+#include "session.h"
 #include "wire.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -117,6 +118,7 @@ struct fastp2p_client { fp_session_hub *hub; };
 fp_session_hub *fp_client_hub(fastp2p_client *c) { return c->hub; }
 typedef struct {
     fastp2p_client client;
+    fp_services services;
     fp_peers *peers;
     op_socket listener[OP_FAM_COUNT];
     const char *name;
@@ -138,7 +140,8 @@ static void up(end *e, const char *name, char key) {
     *e = (end){.listener = {-1, -1}, .name = name};
     CHECK(e->client.hub = fp_hub_new(wake, e));
     fp_hub_online(e->client.hub, true);
-    fp_peers_options o = {.hub = e->client.hub, .self = e->name, .listeners = e->listener, .note = note, .user = e};
+    fp_services_add(&e->services, fp_hub_ops(), e->client.hub);
+    fp_peers_options o = {.services = &e->services, .self = e->name, .listeners = e->listener, .note = note, .user = e};
     CHECK(e->peers = fp_peers_new(&o));
     CHECK(!fp_peers_set_key(e->peers, test_key(key)) && !fp_hub_set_key(e->client.hub, test_key(key)));
 }
@@ -380,9 +383,9 @@ static void replaced(void) {
     pair q = punch(34);
     CHECK(!connected(&A, "node-bravo") && !fp_attempt_connection(q.a));
     CHECK(!fastp2p_session_connect(&A.client, &o, &other)); /* insists on the old one */
-    fp_hub_known(A.client.hub, "node-other", test_public('c'));
+    fp_services_known(&A.services, "node-other", test_public('c'));
     CHECK(state(other) == FASTP2P_SESSION_CONNECTING);
-    fp_hub_known(A.client.hub, "node-bravo", test_public('c'));
+    fp_services_known(&A.services, "node-bravo", test_public('c'));
     fastp2p_session_info i = {.struct_size = sizeof(i)};
     CHECK(!fastp2p_session_get_info(other, &i) && i.state == FASTP2P_SESSION_CLOSED && i.close_code == FASTP2P_EKEY);
     fastp2p_session_release(other);

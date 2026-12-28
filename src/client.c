@@ -1119,6 +1119,7 @@ struct fastp2p_client {
     bool embedded;
     unsigned embed_flags;
     fp_session_hub *hub;
+    fp_services services;
     fp_peers *peers; /* connections that carry the sessions */
     fp_relays *sites; /* and the relay sites they may use, while running */
     bool adaptive_access;
@@ -19854,7 +19855,7 @@ static void meet_start(fastp2p_client *c, json_object *j) {
     if (!id || !valid_node(peer) || !strcmp(peer, c->node) || tunnel_by_id(c, id) >= 0 ||
         secret_from_hex(op_string(j, "secret"), secret) || secret_from_hex(op_string(j, "key"), key))
         return;
-    bool refused = fp_hub_known(c->hub, peer, key);
+    bool refused = fp_services_known(&c->services, peer, key);
     if (id > c->rendezvous_seen)
         c->rendezvous_seen = id;
     /* It replaces what we have. One end has lost it, or has given up. */
@@ -19890,7 +19891,7 @@ static void meet_offer(fastp2p_client *c, json_object *j) {
             char peer[32];
             copy_string(peer, sizeof(peer), t->peer);
             close_tunnel(c, ti, "the peer runs another version of the engine");
-            fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED,
+            fp_services_fail(&c->services, peer, FASTP2P_EUNSUPPORTED,
                         version > LINK_VERSION ? "update this device" : "update the peer device");
             return;
         }
@@ -19922,7 +19923,7 @@ static void meet_offer(fastp2p_client *c, json_object *j) {
 static void meet_end(fastp2p_client *c, json_object *j) {
     const char *peer = op_string(j, "peer");
     if (!strcmp(op_string(j, "reason"), "version"))
-        fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED, "update the peer device");
+        fp_services_fail(&c->services, peer, FASTP2P_EUNSUPPORTED, "update the peer device");
     for (int i = 0; i < NA; ++i) {
         app *a = &c->apps[i];
         if (!a->used || !a->engine || strcmp(a->peer, peer))
@@ -28379,7 +28380,7 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
                 release_engine_rule(c, a);
             continue;
         }
-        if (fp_hub_waits(c->hub, a->peer)) {
+        if (fp_services_wait(&c->services, a->peer)) {
             a->engine_idle = 0;
             if (a->retry == MEET_PARKED)
                 a->retry = now;
@@ -28402,27 +28403,27 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
         if (a && a->tunnel_index < 0 && now >= a->asked_until && !a->peer_absent_streak && a->retry > now + NS)
             a->retry = now + NS;
     }
-    for (unsigned cursor = 0; fp_hub_wanted(c->hub, &cursor, peer);) {
+    for (unsigned cursor = 0; fp_services_wanted(&c->services, &cursor, peer);) {
         if (!valid_node(peer) || !strcmp(peer, c->node)) {
-            fp_hub_fail(c->hub, peer, FASTP2P_EINVAL, "invalid peer node");
+            fp_services_fail(&c->services, peer, FASTP2P_EINVAL, "invalid peer node");
             cursor = 0;
             continue;
         }
         if (fp_peers_connected(c->peers, peer, now))
             continue;
         if (c->login_ok && !c->rendezvous) {
-            fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED, "update the gateway");
+            fp_services_fail(&c->services, peer, FASTP2P_EUNSUPPORTED, "update the gateway");
             cursor = 0;
             continue;
         }
         app *a = session_rule(c, peer);
         if (!a) {
-            fp_hub_fail(c->hub, peer, FASTP2P_ELIMIT, "too many rules");
+            fp_services_fail(&c->services, peer, FASTP2P_ELIMIT, "too many rules");
             cursor = 0;
         } else if (a->tunnel_index < 0 && a->peer_absent_streak) {
             a->peer_absent_streak = 0;
             a->retry = 0;
-            fp_hub_fail(c->hub, peer, FASTP2P_EUNREACH, "peer offline");
+            fp_services_fail(&c->services, peer, FASTP2P_EUNREACH, "peer offline");
             cursor = 0;
         }
     }
@@ -29024,7 +29025,7 @@ static bool direct_backoff(fastp2p_client *c, int ai, uint64_t now) {
 
 /* Returns when to look again. START or END normally comes first. */
 static uint64_t session_ask(fastp2p_client *c, app *a, uint64_t now) {
-    if (!fp_hub_waits(c->hub, a->peer) && !fp_peers_seeks(c->peers, a->peer, now))
+    if (!fp_services_wait(&c->services, a->peer) && !fp_peers_seeks(c->peers, a->peer, now))
         return MEET_PARKED;
     json_object *j = json_object_new_object();
     op_js(j, "peer", a->peer);
@@ -32548,7 +32549,8 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         free(c);
         return FASTP2P_ENOMEM;
     }
-    fp_peers_options peers = {.hub = c->hub, .self = c->node, .listeners = c->udp_listener, .note = peers_note, .user = c};
+    fp_services_add(&c->services, fp_hub_ops(), c->hub);
+    fp_peers_options peers = {.services = &c->services, .self = c->node, .listeners = c->udp_listener, .note = peers_note, .user = c};
     c->peers = fp_peers_new(&peers);
     if (!c->peers) {
         fp_hub_free(c->hub);

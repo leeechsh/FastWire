@@ -46,7 +46,7 @@ typedef struct peer {
         bool initiator, agreed, used; /* used: it has made one */
     } meeting;
     uint64_t until; /* kept that long without a connection or attempt */
-    uint64_t direct_only; /* the meeting for which our sessions wanted no relay */
+    uint64_t direct_only; /* the meeting for which nobody wanted a relay */
     relay relays[FP_PEER_SITES];
     unsigned relay_count;
     uint64_t permitted, renew_at, renewed_at;
@@ -260,7 +260,7 @@ static void set_up(way *w, uint64_t now) {
         fp_conn_free(e->conn);
     }
     e->meeting.used = true;
-    fp_conn_options o = {.hub = p->o.hub, .self = p->o.self, .peer = e->name, .key = p->key,
+    fp_conn_options o = {.services = p->o.services, .self = p->o.self, .peer = e->name, .key = p->key,
                          .peer_key = e->meeting.key, .secret = e->meeting.secret, .client = e->meeting.initiator,
                          .first = carrier_of(w), .rtt = w->proof.rtt};
     e->conn = fp_conn_new(&o, now);
@@ -585,10 +585,10 @@ void fp_peers_permit(fp_peers *p, const char *name, const fp_peers_site *sites, 
 static bool relays_wanted(const fp_peers *p, peer *e, uint64_t now) {
     if (!e->relay_count || !(live(e, now) || e->attempts || now < e->until))
         return false;
-    int allowed = fp_hub_relay(p->o.hub, e->name);
+    int allowed = fp_services_relay(p->o.services, e->name);
     if (allowed >= 0)
         e->direct_only = allowed ? 0 : e->meeting.id;
-    /* What is left of the meeting when such a session has given up is no use to anybody. */
+    /* What is left of the meeting when they have given up is no use to anybody. */
     return allowed && !(allowed < 0 && e->direct_only && e->direct_only == e->meeting.id);
 }
 bool fp_peers_next_permit(fp_peers *p, unsigned *cursor, char name[32], uint64_t now) {
@@ -613,8 +613,8 @@ static void relay_packet(void *user, const uint8_t *data, size_t size, uint64_t 
 static void relays_service(fp_peers *p, peer *e, uint64_t now) {
     if (!e->relay_count)
         return;
-    /* A session that may not use the relay waits for a direct path. */
-    if (relayed(e, now) && !e->attempts && e->punch_at > now + PUNCH_WAITED && fp_hub_waits(p->o.hub, e->name))
+    /* Somebody who may not use the relay waits for a direct path. */
+    if (relayed(e, now) && !e->attempts && e->punch_at > now + PUNCH_WAITED && fp_services_wait(p->o.services, e->name))
         e->punch_at = now + PUNCH_WAITED;
     bool wanted = relays_wanted(p, e, now) && now < e->permitted;
     /* Without a connection the way can be proven before the ends agree. */

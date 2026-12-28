@@ -662,7 +662,8 @@ def relay(first):
         c.b.until("the change to WSS", lambda: c.sites[0].stops == 2, 25)
         time.sleep(3)
         check(c.paths() == ["site"], "it lost the relay")
-        return c.kept(3000)
+        # Until the change every resend is lost again with .4, and each waits longer.
+        return c.kept(6000)
 
     def not_permitted(c):
         c.b.gateway.permits = False

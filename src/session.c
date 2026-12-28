@@ -20,8 +20,6 @@
 #define CREDIT_STEP (OPQ_UNI_WINDOW / 8)
 #define LINK_SESSIONS 16
 #define BACKLOG_MAX 64
-/* Out of this many picks, one goes to the lowest waiting priority. */
-#define LOW_SHARE 20
 
 /* Datagram: type, flags, session, channel. */
 #define DG_HEAD 4
@@ -92,7 +90,6 @@ static void cond_wait(fp_cond *c, fp_lock *l, uint64_t ns) {
 /* ---- objects ---- */
 typedef struct chunk {
     struct chunk *next;
-    uint64_t start; /* stream offset, sending side */
     size_t size, taken;
     uint8_t data[];
 } chunk;
@@ -109,6 +106,7 @@ typedef struct {
 
 typedef struct stream stream;
 typedef struct channel channel;
+typedef struct fp_session_link fp_session_link;
 typedef struct fastp2p_session session;
 
 /* One unidirectional QUIC stream. It lives until QUIC is done with it, which
@@ -120,9 +118,7 @@ struct stream {
     int level;   /* priority */
     int64_t sid; /* -1 not opened yet */
     bool sending, blocked, fin, fin_sent, abort, aborted;
-    /* sending */
-    chunk *head, *tail, *cursor;
-    uint64_t end, acked;
+    fp_out out;
     /* receiving */
     uint8_t first[STREAM_HEAD];
     unsigned have;
@@ -197,21 +193,25 @@ struct fastp2p_listener {
 struct fp_session_link {
     fp_session_link *next;
     fp_session_hub *hub;
+    fp_link *link;
+    unsigned index;
+    /* What it knows of the link, for as long as that exists. */
     opq *q;
     bool server;
-    char peer[32], self[32];
-    uint8_t peer_key[32]; /* proven by the handshake */
+    const char *peer, *self;
+    const uint8_t *peer_key;
     bool bound;
     uint8_t binding[32]; /* exported from this connection's TLS secrets */
     uint64_t created, cooling[256];
     uint8_t next_id;
     uint32_t route;
-    unsigned picks;
+    unsigned picks; /* that gave something */
     stream *streams, *last;
     /* Owner thread only: the datagram handed to QUIC, taken off its queue. */
     dgram *current;
     session *current_session;
     channel *current_channel;
+    int current_level;
     uint8_t frame[DG_HEAD + FASTP2P_DATAGRAM_MAX];
     size_t frame_size;
     bool halved;
@@ -398,32 +398,13 @@ static void stream_free(fp_session_link *l, stream *t) {
             t->ch->rx = NULL;
     }
     link_remove(l, t);
-    chunks_free(t->head);
+    fp_out_free(&t->out);
     free(t);
-}
-static int stream_put(stream *t, const void *data, size_t size) {
-    chunk *c = malloc(sizeof(*c) + size);
-    if (!c)
-        return -1;
-    c->next = NULL;
-    c->start = t->end;
-    c->size = size;
-    c->taken = 0;
-    memcpy(c->data, data, size);
-    if (t->tail)
-        t->tail->next = c;
-    else
-        t->head = c;
-    t->tail = c;
-    if (!t->cursor)
-        t->cursor = c;
-    t->end += size;
-    return 0;
 }
 static stream *stream_begin(session *s, channel *ch) {
     stream *t = stream_new(s->link, s, ch, true);
     uint8_t head[STREAM_HEAD] = {'F', 'S', STREAM_VERSION, s->id, ch ? ch->id : 0};
-    if (t && stream_put(t, head, sizeof(head))) {
+    if (t && fp_out_put(&t->out, head, sizeof(head))) {
         stream_free(s->link, t);
         t = NULL;
     }
@@ -438,7 +419,7 @@ static int control(session *s, uint8_t type, const void *body, size_t size) {
     frame[2] = (uint8_t)size;
     if (size)
         memcpy(frame + 3, body, size);
-    return stream_put(s->ctl_tx, frame, 3 + size);
+    return fp_out_put(&s->ctl_tx->out, frame, 3 + size);
 }
 static void close_message(session *s) {
     uint8_t body[4 + FASTP2P_REASON_MAX];
@@ -466,7 +447,7 @@ static void session_detach(session *s, uint64_t now) {
         t->owner = NULL;
         if (t->sending && t == s->ctl_tx)
             t->fin = true;
-        else if (t->sending && t->acked == t->end)
+        else if (t->sending && !fp_out_held(&t->out))
             t->fin = true;
         else if (!t->sending && t->ch && t->ch->peer_fin)
             ; /* complete, closes by itself */
@@ -489,8 +470,7 @@ static void session_detach(session *s, uint64_t now) {
 }
 static bool flushed(const session *s) {
     for (unsigned i = 0; i < 256; ++i)
-        if (s->channels[i] && s->channels[i]->tx &&
-            s->channels[i]->tx->acked != s->channels[i]->tx->end)
+        if (s->channels[i] && s->channels[i]->tx && fp_out_held(&s->channels[i]->tx->out))
             return false;
     return true;
 }
@@ -864,7 +844,6 @@ static int on_data(void *user, void *ctx, const uint8_t *data, size_t size, int 
                 return -1;
             }
             add->next = NULL;
-            add->start = 0;
             add->taken = 0;
             add->size = size;
             memcpy(add->data, data, size);
@@ -899,18 +878,9 @@ static void on_acked(void *user, void *ctx, uint64_t end) {
     fp_session_link *l = user;
     stream *t = ctx;
     lock(&l->hub->lock);
-    t->acked = end;
-    while (t->head && t->head->start + t->head->size <= end) {
-        chunk *c = t->head;
-        t->head = c->next;
-        if (!t->head)
-            t->tail = NULL;
-        if (t->cursor == c)
-            t->cursor = c->next;
-        free(c);
-    }
+    fp_out_acked(&t->out, end);
     if (t->owner && t->ch)
-        room(t->owner, t->ch, (uint32_t)(t->end - t->acked));
+        room(t->owner, t->ch, (uint32_t)fp_out_held(&t->out));
     unlock(&l->hub->lock);
 }
 static void on_writable(void *user, void *ctx) {
@@ -1004,7 +974,7 @@ done:
 }
 static bool stream_waiting(const stream *t) {
     return t->sending && t->sid >= 0 && !t->blocked && !t->abort && !t->aborted &&
-           (t->cursor || (t->fin && !t->fin_sent));
+           (fp_out_waiting(&t->out) || (t->fin && !t->fin_sent));
 }
 static void frame_build(fp_session_link *l, size_t max) {
     const dgram *d = l->current;
@@ -1055,14 +1025,7 @@ static bool pick_level(fp_session_link *l, int level, uint64_t now, opq_item *it
             for (stream *t = l->streams; t; t = t->next) {
                 if (t->level != level || !stream_waiting(t))
                     continue;
-                size_t total = 0;
-                chunk *c = t->cursor;
-                for (; c && item->count < OPQ_ITEM_VECS && total < 1400; c = c->next) {
-                    item->vec[item->count].data = c->data + c->taken;
-                    item->vec[item->count++].size = c->size - c->taken;
-                    total += c->size - c->taken;
-                }
-                item->fin = !c && t->fin;
+                item->fin = fp_out_pick(&t->out, item) && t->fin;
                 item->sid = t->sid;
                 item->context = t;
                 link_remove(l, t);
@@ -1089,6 +1052,7 @@ static bool pick_level(fp_session_link *l, int level, uint64_t now, opq_item *it
             l->current = dq_pop(&ch->out);
             l->current_session = s;
             l->current_channel = ch;
+            l->current_level = level;
             l->halved = false;
             room(s, ch, ch->out.bytes);
             frame_build(l, max);
@@ -1101,26 +1065,24 @@ static bool pick_level(fp_session_link *l, int level, uint64_t now, opq_item *it
     }
     return false;
 }
-static int on_pick(void *user, opq_item *item, size_t max) {
+static int on_pick(void *user, fp_level at, opq_item *item, size_t max) {
+    static const int levels[FP_LEVELS] = {FASTP2P_PRIORITY_REALTIME, FASTP2P_PRIORITY_MEDIA, -1, FASTP2P_PRIORITY_BULK};
     fp_session_link *l = user;
+    int level = levels[at];
     bool found = false;
-    lock(&l->hub->lock);
-    if (max < DG_HALF_HEAD + FASTP2P_DATAGRAM_MAX / 2) {
-        unlock(&l->hub->lock);
+    if (level < 0 || max < DG_HALF_HEAD + FASTP2P_DATAGRAM_MAX / 2)
         return 0;
-    }
-    if (l->current) {
+    lock(&l->hub->lock);
+    if (!l->current) {
+        found = pick_level(l, level, mono(), item, max);
+        l->picks += found;
+    } else if (l->current_level == level) {
         frame_build(l, max);
         item->datagram = 1;
         item->count = 1;
         item->vec[0].data = l->frame;
         item->vec[0].size = l->frame_size;
         found = true;
-    } else {
-        uint64_t now = mono();
-        bool low = ++l->picks % LOW_SHARE == 0;
-        for (int i = 0; i < 3 && !found; ++i)
-            found = pick_level(l, low ? 2 - i : i, now, item, max);
     }
     unlock(&l->hub->lock);
     return found;
@@ -1148,22 +1110,10 @@ static void on_sent(void *user, const opq_item *item, op_ssize taken, int blocke
             total += item->vec[i].size;
         if (taken >= 0 && item->fin && (size_t)taken == total)
             t->fin_sent = true;
-        for (size_t left = taken > 0 ? (size_t)taken : 0; left && t->cursor;) {
-            size_t n = t->cursor->size - t->cursor->taken;
-            if (n > left)
-                n = left;
-            t->cursor->taken += n;
-            left -= n;
-            if (t->cursor->taken == t->cursor->size)
-                t->cursor = t->cursor->next;
-        }
+        fp_out_sent(&t->out, taken);
     }
     unlock(&l->hub->lock);
 }
-static const opq_session_ops session_ops = {
-    on_opened, on_data, on_acked, on_writable, on_closed, on_datagram, on_pick, on_sent,
-};
-
 /* ---- owner thread ---- */
 fp_session_hub *fp_hub_new(void (*wake_owner)(void *), void *user) {
     fp_session_hub *h = calloc(1, sizeof(*h));
@@ -1257,14 +1207,15 @@ static bool other_key(session *s, const uint8_t key[32]) {
     key_failed(s, "the peer has another device key");
     return true;
 }
-bool fp_hub_known(fp_session_hub *h, const char *peer, const uint8_t key[32]) {
-    bool refused = false, waits = false;
+static unsigned hub_known(void *user, const char *peer, const uint8_t key[32]) {
+    fp_session_hub *h = user;
+    unsigned all = 0;
     lock(&h->lock);
     for (session *s = h->sessions; s; s = s->next)
         if (s->state == FASTP2P_SESSION_CONNECTING && !s->link && !s->incoming && !strcmp(s->peer, peer))
-            *(other_key(s, key) ? &refused : &waits) = true;
+            all |= other_key(s, key) ? FP_KEY_REFUSED : FP_KEY_WAITS;
     unlock(&h->lock);
-    return refused && !waits;
+    return all;
 }
 static void begin(session *s, fp_session_link *l, uint64_t now) {
     if (other_key(s, l->peer_key))
@@ -1344,7 +1295,8 @@ void fp_hub_dispatch(fp_session_hub *h) {
     }
     unlock(&h->lock);
 }
-bool fp_hub_wanted(fp_session_hub *h, unsigned *cursor, char peer[32]) {
+static bool hub_wanted(void *user, unsigned *cursor, char peer[32]) {
+    fp_session_hub *h = user;
     unsigned i = 0;
     bool found = false;
     lock(&h->lock);
@@ -1359,34 +1311,27 @@ bool fp_hub_wanted(fp_session_hub *h, unsigned *cursor, char peer[32]) {
     unlock(&h->lock);
     return found;
 }
-bool fp_hub_waits(fp_session_hub *h, const char *peer) {
-    char name[32];
-    bool waits = false;
-    for (unsigned cursor = 0; !waits && fp_hub_wanted(h, &cursor, name);)
-        waits = !strcmp(name, peer);
-    return waits;
-}
-int fp_hub_relay(fp_session_hub *h, const char *peer) {
-    bool waits = false, allows = false, open = false;
+static unsigned hub_relay(void *user, const char *peer) {
+    fp_session_hub *h = user;
+    unsigned all = 0;
     lock(&h->lock);
-    for (session *s = h->sessions; s; s = s->next) {
-        if (s->state == FASTP2P_SESSION_CLOSED || strcmp(s->peer, peer))
-            continue;
-        allows |= !s->direct_only;
-        waits |= s->direct_only;
-        open |= s->direct_only && s->link;
-    }
+    for (session *s = h->sessions; s; s = s->next)
+        if (s->state != FASTP2P_SESSION_CLOSED && !strcmp(s->peer, peer))
+            all |= !s->direct_only ? FP_RELAY_ALLOWED : s->link ? FP_RELAY_FORBIDDEN : FP_RELAY_WAITS;
     unlock(&h->lock);
-    return open ? 0 : allows ? 1 : waits ? 0 : -1;
+    return all;
 }
-void fp_hub_fail(fp_session_hub *h, const char *peer, int code, const char *reason) {
+static void hub_fail(void *user, const char *peer, int code, const char *reason) {
+    fp_session_hub *h = user;
     lock(&h->lock);
     for (session *s = h->sessions; s; s = s->next)
         if (!s->link && !s->incoming && s->state == FASTP2P_SESSION_CONNECTING && !strcmp(s->peer, peer))
             mark_closed(s, code, reason);
     unlock(&h->lock);
 }
-static void link_stats(fp_session_link *l, fastp2p_path_kind path, uint32_t route) {
+static void link_stats(fp_session_link *l) {
+    uint32_t route;
+    fastp2p_path_kind path = fp_link_path(l->link, &route);
     opq_stats q;
     if (opq_get_stats(l->q, &q))
         return;
@@ -1418,32 +1363,29 @@ static void link_stats(fp_session_link *l, fastp2p_path_kind path, uint32_t rout
             if (x->link == l)
                 raise_event(x, FASTP2P_ON_PATH);
 }
-fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *self, const char *peer, const uint8_t key[32],
-                             bool server) {
+static void *link_attach(void *user, fp_link *link, unsigned index) {
+    fp_session_hub *h = user;
     fp_session_link *l = calloc(1, sizeof(*l));
     if (!l)
         return NULL;
     l->hub = h;
-    l->q = q;
-    l->server = server;
-    memcpy(l->peer_key, key, sizeof(l->peer_key));
+    l->link = link;
+    l->index = index;
+    l->q = fp_link_quic(link);
+    l->server = fp_link_server(link);
+    l->self = fp_link_self(link);
+    l->peer = fp_link_peer(link);
+    l->peer_key = fp_link_key(link);
     l->created = mono();
-    snprintf(l->peer, sizeof(l->peer), "%s", peer);
-    snprintf(l->self, sizeof(l->self), "%s", self);
-    l->bound = !opq_export(q, "EXPORTER-FastPeer-session", l->binding, sizeof(l->binding));
-    if (opq_session_attach(q, &session_ops, l)) {
-        free(l);
-        return NULL;
-    }
+    l->bound = !opq_export(l->q, "EXPORTER-FastPeer-session", l->binding, sizeof(l->binding));
     lock(&h->lock);
     l->next = h->links;
     h->links = l;
     unlock(&h->lock);
     return l;
 }
-void fp_link_requeue(fp_session_link *l) {
-    if (!l)
-        return;
+static void link_requeue(void *part) {
+    fp_session_link *l = part;
     lock(&l->hub->lock);
     for (session *s = l->hub->sessions; s; s = s->next)
         if (s->link == l && !s->incoming && s->state == FASTP2P_SESSION_CONNECTING) {
@@ -1454,19 +1396,9 @@ void fp_link_requeue(fp_session_link *l) {
         }
     unlock(&l->hub->lock);
 }
-uint64_t fp_link_grace(fp_session_link *l) {
-    uint64_t grace = 0;
-    bool any = false;
-    lock(&l->hub->lock);
-    for (session *s = l->hub->sessions; s; s = s->next)
-        if (s->link == l && s->state != FASTP2P_SESSION_CLOSED) {
-            any = true;
-            grace = s->grace > grace ? s->grace : grace;
-        }
-    unlock(&l->hub->lock);
-    return any ? grace : RECOVER_DEFAULT;
-}
-void fp_link_recover(fp_session_link *l, bool recovering, uint64_t silent) {
+static void link_recover(void *part, bool recovering, uint64_t silent, uint64_t now) {
+    fp_session_link *l = part;
+    (void)now;
     lock(&l->hub->lock);
     for (session *s = l->hub->sessions; s; s = s->next) {
         if (s->link != l || s->state == FASTP2P_SESSION_CLOSED)
@@ -1500,16 +1432,14 @@ void fp_link_recover(fp_session_link *l, bool recovering, uint64_t silent) {
     }
     unlock(&l->hub->lock);
 }
-void fp_link_free(fp_session_link *l, int code, const char *reason) {
-    if (!l)
-        return;
+static void link_detach(void *part, int code, const char *reason) {
+    fp_session_link *l = part;
     fp_session_hub *h = l->hub;
-    opq_session_detach(l->q);
     lock(&h->lock);
     for (session *s = h->sessions; s; s = s->next)
         if (s->link == l) {
             session_detach(s, 0);
-            mark_closed(s, code, reason ? reason : "connection closed");
+            mark_closed(s, code, reason);
         }
     for (fp_session_link **p = &h->links; *p; p = &(*p)->next)
         if (*p == l) {
@@ -1522,12 +1452,23 @@ void fp_link_free(fp_session_link *l, int code, const char *reason) {
     free(l->current);
     free(l);
 }
-bool fp_link_busy(fp_session_link *l) {
-    if (!l)
-        return false;
+static bool link_busy(void *part, uint64_t *grace, uint64_t now) {
+    fp_session_link *l = part;
+    bool busy = false, open = false;
+    uint64_t longest = 0;
+    (void)now;
     lock(&l->hub->lock);
-    bool busy = link_count(l) > 0;
+    for (session *s = l->hub->sessions; s; s = s->next) {
+        if (s->link != l)
+            continue;
+        busy = true;
+        if (s->state != FASTP2P_SESSION_CLOSED) {
+            open = true;
+            longest = s->grace > longest ? s->grace : longest;
+        }
+    }
     unlock(&l->hub->lock);
+    *grace = open ? longest : RECOVER_DEFAULT;
     return busy;
 }
 static void session_service(session *s, uint64_t now) {
@@ -1546,10 +1487,11 @@ static void session_service(session *s, uint64_t now) {
     }
     session_detach(s, now);
 }
-void fp_link_service(fp_session_link *l, fastp2p_path_kind path, uint32_t route, uint64_t now) {
+static void link_service(void *part, uint64_t now) {
+    fp_session_link *l = part;
     fp_session_hub *h = l->hub;
     lock(&h->lock);
-    link_stats(l, path, route);
+    link_stats(l);
     for (session *s = h->sessions; s; s = s->next)
         if (s->link == l)
             session_service(s, now);
@@ -1558,7 +1500,7 @@ void fp_link_service(fp_session_link *l, fastp2p_path_kind path, uint32_t route,
         next = t->next;
         if (t->sending && t->sid < 0) {
             int64_t sid;
-            if (!opq_open_stream(l->q, t, &sid))
+            if (!fp_link_open(l->link, l->index, t, &sid))
                 t->sid = sid;
         }
         if (t->abort && !t->aborted && t->sid >= 0) {
@@ -1572,6 +1514,15 @@ void fp_link_service(fp_session_link *l, fastp2p_path_kind path, uint32_t route,
     }
     unlock(&h->lock);
 }
+static const fp_service session_service_ops = {
+    .magic = {'F', 'S'}, .tag = OPQ_DG_WHOLE,
+    .wanted = hub_wanted, .relay = hub_relay, .known = hub_known, .fail = hub_fail,
+    .attach = link_attach, .requeue = link_requeue, .detach = link_detach,
+    .busy = link_busy, .recover = link_recover, .service = link_service,
+    .opened = on_opened, .data = on_data, .acked = on_acked, .writable = on_writable,
+    .closed = on_closed, .datagram = on_datagram, .pick = on_pick, .sent = on_sent,
+};
+const fp_service *fp_hub_ops(void) { return &session_service_ops; }
 
 /* ---- public ---- */
 static bool service_valid(const char *s) {
@@ -2041,7 +1992,7 @@ int fastp2p_stream_write(fastp2p_session *s, uint8_t id, const void *data, size_
             rc = FASTP2P_ENOMEM;
             break;
         }
-        uint64_t used = ch->tx->end - ch->tx->acked;
+        uint64_t used = fp_out_held(&ch->tx->out);
         if (used >= ch->send_limit) {
             ch->want_room = true;
             if (!wait_on(s->hub, &ch->writable, end))
@@ -2053,7 +2004,7 @@ int fastp2p_stream_write(fastp2p_session *s, uint8_t id, const void *data, size_
             n = (size_t)(ch->send_limit - used);
         if (n > CHUNK_MAX)
             n = CHUNK_MAX;
-        if (stream_put(ch->tx, (const uint8_t *)data + put, n)) {
+        if (fp_out_put(&ch->tx->out, (const uint8_t *)data + put, n)) {
             rc = FASTP2P_ENOMEM;
             break;
         }
@@ -2118,7 +2069,7 @@ int fastp2p_channel_get_stats(fastp2p_session *s, uint8_t id, fastp2p_channel_st
         bool dg = ch->kind == FASTP2P_CHANNEL_DATAGRAM;
         *out = (fastp2p_channel_stats){
             .struct_size = size,
-            .send_queued_bytes = dg ? ch->out.bytes : ch->tx ? (uint32_t)(ch->tx->end - ch->tx->acked) : 0,
+            .send_queued_bytes = dg ? ch->out.bytes : ch->tx ? (uint32_t)(fp_out_held(&ch->tx->out)) : 0,
             .recv_queued_bytes = dg ? ch->in.bytes : ch->rx_bytes,
             .sent = ch->sent, .received = ch->received, .expired = ch->expired,
             .discarded = ch->discarded, .recv_dropped = ch->recv_dropped, .split = ch->split,

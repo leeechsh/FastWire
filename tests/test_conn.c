@@ -6,6 +6,7 @@ static uint64_t idle_time = UINT64_C(30000000000);
 #define IDLE_TIME idle_time
 #include "keys.h"
 #include "../src/conn.c"
+#include "session.h"
 #include "platform.h"
 #include "wire.h"
 #include <arpa/inet.h>
@@ -169,6 +170,7 @@ static void wire_down(int kind) {
 /* ---- one end ---- */
 typedef struct {
     fp_session_hub *hub;
+    fp_services services;
     int server, wake[2];
     fp_conn *conn;
     fp_carrier carrier[3];
@@ -203,7 +205,7 @@ static fp_carrier carrier_of(end *e, int kind) {
                           : (fp_carrier){FASTP2P_PATH_SITE_RELAY, 1284, send_relay, closed_relay, e};
 }
 static void conn_up(end *e, int first) {
-    fp_conn_options o = {.hub = e->hub, .self = e->server ? "node-bbbb" : "node-aaaa",
+    fp_conn_options o = {.services = &e->services, .self = e->server ? "node-bbbb" : "node-aaaa",
                          .peer = e->server ? "node-aaaa" : "node-bbbb", .secret = (const uint8_t *)e->secret,
                          .key = test_key(e->key), .peer_key = test_public(e->expects),
                          .client = !e->server, .first = carrier_of(e, first), .rtt = 10000000};
@@ -337,6 +339,7 @@ static void end_up(end *e, int server, int first) {
     fcntl(e->wake[0], F_SETFL, O_NONBLOCK);
     fcntl(e->wake[1], F_SETFL, O_NONBLOCK);
     CHECK(e->hub = fp_hub_new(end_wake, e));
+    fp_services_add(&e->services, fp_hub_ops(), e->hub);
     fp_hub_online(e->hub, true);
     if (first)
         conn_up(e, first);
