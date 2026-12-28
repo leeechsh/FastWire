@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.18)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  project(fastwire_pathset LANGUAGES C)
+  include(CTest)
+endif()
+
+add_library(fp_pathset STATIC fp_pathset.c)
+target_compile_features(fp_pathset PUBLIC c_std_11)
+target_include_directories(fp_pathset PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(fp_pathset PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+  add_executable(test-pathset tests/test_pathset.c)
+  target_link_libraries(test-pathset PRIVATE fp_pathset)
+  add_test(NAME pathset COMMAND test-pathset)
+endif()
