@@ -1,5 +1,6 @@
 #include "fp_site_connection.h"
 #include "fp_site_window.h"
+#include "fp_site_liveness.h"
 #include "wire.h"
 #include "fp_site_auth.h"
 #include <stdlib.h>
@@ -20,6 +21,7 @@ typedef struct {
     fp_peer_link active, pending;
     uint8_t challenge[32];
     bool initial_probe_seen;
+    bool proven; /* answered on this connection, and not yet found offline */
 } channel;
 
 typedef struct {
@@ -43,7 +45,8 @@ struct fp_site_connection {
     unsigned first, count;
     fp_site_stats stats;
     fp_site_window window;
-    bool paused;
+    fp_site_liveness liveness;
+    bool paused, stalled;
     char *url, *ca, *cert, *key;
     fp_site_identity *identity;
     uint8_t proof[FP_AUTH_MAX];
@@ -171,7 +174,7 @@ static void invalidate(channel *p) {
     }
     p->active = p->pending = (fp_peer_link){0};
     p->busy_until = p->sent_at = p->smoothed = p->next_check = 0;
-    p->initial_probe_seen = false;
+    p->initial_probe_seen = p->proven = false;
 }
 
 static void release(fp_site_connection *s) {
@@ -185,7 +188,8 @@ static void release(fp_site_connection *s) {
     s->proof_len = s->proof_sent = 0;
     s->stats.discarded += s->count;
     fp_site_window_reset(&s->window);
-    s->paused = false;
+    s->liveness = (fp_site_liveness){0};
+    s->paused = s->stalled = false;
     s->used = s->first = s->count = 0;
     s->pong_by = 0;
     for (int i = 0; i < CHANNELS; ++i)
@@ -216,6 +220,20 @@ static void retry(fp_site_connection *s, uint64_t now) {
     s->retry = now + (SECOND << s->failures) + jitter % (SECOND / 2);
     if (s->failures < 5)
         ++s->failures;
+}
+
+/* The connection went silent. Unlike a refused or closed one, this is most
+ * likely our own network change, so a proven site is dialled again at once.
+ * It must stay up for 30 seconds to earn that, or the normal backoff applies. */
+static void replace(fp_site_connection *s, uint64_t now) {
+    bool stable = s->state == FP_SITE_READY && now >= s->stable_at;
+    retry(s, now);
+    if (stable) {
+        uint32_t jitter;
+        fp_random(&jitter, sizeof(jitter));
+        s->retry = now + jitter % (SECOND / 4);
+        s->failures = 0;
+    }
 }
 
 static bool dial(fp_site_connection *s, uint64_t now) {
@@ -396,19 +414,23 @@ bool fp_site_send(fp_site_connection *s, uint64_t remote, const uint8_t *packet,
     return enqueue(s, p, FP_SITE_DATA, packet, len);
 }
 
+static uint64_t probe_deadline(const channel *p) {
+    uint64_t deadline = 4 * p->smoothed + SECOND / 10;
+    return deadline < SECOND / 2 ? SECOND / 2 : deadline;
+}
+
 static void probe(fp_site_connection *s, channel *p, uint64_t now) {
     if (!authorized(p, now)) {
         invalidate(p);
         return;
     }
+    if (p->proven && p->pending.binding && now >= p->sent_at + probe_deadline(p))
+        fp_site_liveness_suspect(&s->liveness, now, p->smoothed);
     /* An active flow should not spend the entire idle lease on a silent
      * connection. Keep the pending challenge for recovery, including WANs
      * with an RTT above the normal probe interval. */
     if (now < p->busy_until && p->active.binding && p->pending.binding) {
-        uint64_t deadline = 4 * p->smoothed + SECOND / 10;
-        if (deadline < SECOND / 2)
-            deadline = SECOND / 2;
-        if (now >= p->sent_at + deadline) {
+        if (now >= p->sent_at + probe_deadline(p)) {
             fp_peer_drop(p->peer, p->active);
             p->active = (fp_peer_link){0};
         }
@@ -444,6 +466,7 @@ static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64
             return false;
         ++s->epoch;
         s->state = FP_SITE_READY;
+        fp_site_liveness_heard(&s->liveness, now);
         s->ping_at = now + 15 * SECOND;
         s->stable_at = now + 30 * SECOND;
         return true;
@@ -485,6 +508,7 @@ static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64
              * fresh measurements. The gateway separately damps switchback. */
             p->smoothed = p->smoothed ? (p->smoothed + sample) / 2 : sample;
             p->initial_probe_seen = false;
+            p->proven = true;
             p->active = p->pending;
             p->pending = (fp_peer_link){0};
             p->next_check = now + (now < p->busy_until ? SECOND / 5 : SECOND);
@@ -495,6 +519,18 @@ static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64
         p->receive(p->user, p->remote, plain, len);
     }
     return true;
+}
+
+static void heard(fp_site_connection *s, uint64_t now) {
+    if (!fp_site_liveness_heard(&s->liveness, now))
+        return;
+    /* The relay is fine, so the silent peers are offline. Do not ask again
+     * for them until they have answered once more. */
+    for (int i = 0; i < CHANNELS; ++i) {
+        channel *p = &s->peers[i];
+        if (p->pending.binding && now >= p->sent_at + probe_deadline(p))
+            p->proven = false;
+    }
 }
 
 static bool read_frames(fp_site_connection *s, uint64_t now) {
@@ -511,6 +547,7 @@ static bool read_frames(fp_site_connection *s, uint64_t now) {
             break;
         if (rc != CURLE_OK || !meta || (meta->flags & CURLWS_CLOSE))
             return false;
+        heard(s, now);
         if (meta->flags & CURLWS_PONG) {
             if (n == sizeof(s->ping) && !meta->bytesleft && fp_equal(buf, s->ping, n))
                 s->pong_by = 0;
@@ -561,6 +598,9 @@ static bool write_frames(fp_site_connection *s, uint64_t now) {
             if (sent > left || (rc != CURLE_OK && rc != CURLE_AGAIN))
                 return false;
             f->offset += sent;
+            if (s->stalled && sent)
+                fp_site_liveness_progress(&s->liveness, now);
+            s->stalled = sent != left;
             if (sent != left) {
                 blocked = f->kind == FP_SITE_DATA;
                 break;
@@ -582,9 +622,11 @@ static bool write_frames(fp_site_connection *s, uint64_t now) {
 }
 
 static bool heartbeat(fp_site_connection *s, uint64_t now) {
+    if (fp_site_liveness_dead(&s->liveness, now))
+        return false;
     if (s->pong_by)
         return now < s->pong_by;
-    if (now < s->ping_at)
+    if (now < s->ping_at && !fp_site_liveness_checking(&s->liveness))
         return true;
     if (now >= s->ping_at + 10 * SECOND)
         return false;
@@ -639,6 +681,8 @@ void fp_site_step(fp_site_connection *s, uint64_t local_id, uint64_t now) {
     for (int i = 0; i < CHANNELS; ++i)
         if (s->peers[i].peer)
             probe(s, &s->peers[i], now);
-    if (!heartbeat(s, now) || !write_frames(s, now))
+    if (!heartbeat(s, now))
+        replace(s, now);
+    else if (!write_frames(s, now))
         retry(s, now);
 }

@@ -2,6 +2,7 @@
  * No gateway login, real identity, NAT scan, system TUN or listener is started. */
 #include "client.c"
 #include "fp_site_window.h"
+#include "fp_site_liveness.h"
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -44,6 +45,8 @@ static void pump(fastp2p_client **clients, uint64_t until) {
     CHECK(mono() < until);
     for (unsigned i = 0; i < 3; ++i) {
         fastp2p_client *c = clients[i];
+        if (!c)
+            continue;
         service_gateway(c);
         struct curl_waitfd fd;
         int events;
@@ -176,6 +179,132 @@ static void interop(char **argv) {
     fp_crypto_clear(&ca.crypto);
 }
 
+static void test_liveness(void) {
+    fp_site_liveness l = {0};
+    uint64_t t = 100 * NS;
+    CHECK(!fp_site_liveness_heard(&l, t));
+    fp_site_liveness_suspect(&l, t + NS - 1, 0);
+    CHECK(!fp_site_liveness_checking(&l)); /* heard too recently */
+    fp_site_liveness_suspect(&l, t + NS, 0);
+    CHECK(fp_site_liveness_checking(&l) && !fp_site_liveness_dead(&l, t + 3 * NS - 1));
+    fp_site_liveness_suspect(&l, t + 2 * NS, 0); /* does not postpone it */
+    CHECK(fp_site_liveness_dead(&l, t + 3 * NS));
+    CHECK(fp_site_liveness_heard(&l, t + 3 * NS) && !fp_site_liveness_dead(&l, t + 9 * NS));
+    fp_site_liveness_progress(&l, t + 4 * NS);
+    CHECK(!fp_site_liveness_checking(&l));
+    /* A slow uplink that still drains, and a link with a long round trip. */
+    fp_site_liveness_suspect(&l, t + 10 * NS, 0);
+    fp_site_liveness_progress(&l, t + 11 * NS);
+    CHECK(!fp_site_liveness_dead(&l, t + 13 * NS - 1) && fp_site_liveness_dead(&l, t + 13 * NS));
+    fp_site_liveness_heard(&l, t + 20 * NS);
+    fp_site_liveness_suspect(&l, t + 30 * NS, NS);
+    CHECK(!fp_site_liveness_dead(&l, t + 34 * NS - 1) && fp_site_liveness_dead(&l, t + 34 * NS));
+}
+
+#ifndef _WIN32
+/* A loopback TCP forwarder whose current connection can go silent for good. */
+static struct { int listener, fd[2], frozen[2], port; } hop;
+
+static void hop_step(void) {
+    if (hop.fd[0] < 0) {
+        hop.fd[0] = accept(hop.listener, NULL, NULL);
+        if (hop.fd[0] < 0)
+            return;
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)hop.port),
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        CHECK((hop.fd[1] = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
+        CHECK(!connect(hop.fd[1], (struct sockaddr *)&to, sizeof(to)));
+    }
+    for (int i = 0; i < 2; ++i) {
+        uint8_t data[16384];
+        ssize_t n = recv(hop.fd[i], data, sizeof(data), MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        if (n <= 0) {
+            close(hop.fd[0]);
+            close(hop.fd[1]);
+            hop.fd[0] = hop.fd[1] = -1;
+            return;
+        }
+        for (ssize_t sent = 0; sent < n;) {
+            ssize_t k = send(hop.fd[!i], data + sent, (size_t)(n - sent), 0);
+            CHECK(k > 0);
+            sent += k;
+        }
+    }
+}
+
+static void pump_hop(fastp2p_client **clients, uint64_t until) {
+    pump(clients, until);
+    hop_step();
+}
+
+/* An offline peer must not cost the relay connection. A relay connection that
+ * goes silent must be replaced long before the 25 second heartbeat limit. */
+static void silence(char **argv) {
+    char url[64];
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(at);
+    const char *colon = strrchr(argv[1], ':');
+    CHECK(colon && (hop.port = atoi(colon + 1)) > 0);
+    CHECK((hop.listener = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
+    CHECK(!bind(hop.listener, (struct sockaddr *)&at, len) && !listen(hop.listener, 4));
+    CHECK(!getsockname(hop.listener, (struct sockaddr *)&at, &len));
+    CHECK(!fcntl(hop.listener, F_SETFL, O_NONBLOCK));
+    hop.fd[0] = hop.fd[1] = -1;
+    snprintf(url, sizeof(url), "wss://127.0.0.1:%d/v1/relay", ntohs(at.sin_port));
+
+    fastp2p_client *clients[3] = {0};
+    for (int i = 0; i < 2; ++i) {
+        fastp2p_client *c = clients[i] = calloc(1, sizeof(*c));
+        CHECK(c && (c->multi = curl_multi_init()));
+        c->node_id = op_node_id(i ? "client-b" : "client-a");
+        CHECK(!setenv("FASTPEER_SITE_URL", i ? argv[1] : url, 1));
+        CHECK(!setenv("FASTPEER_SITE_CERT", argv[3 + 2*i], 1));
+        CHECK(!setenv("FASTPEER_SITE_KEY", argv[4 + 2*i], 1));
+        start_site(c);
+        CHECK(c->site);
+    }
+    fastp2p_client *a = clients[0], *b = clients[1];
+    test_peer ab = {0}, ba = {0};
+    attach_pair(a, b, &ab, &ba, 300);
+    uint64_t deadline = mono() + 12 * NS;
+    while (!verified(&ab) || !verified(&ba))
+        pump_hop(clients, deadline);
+
+    clients[1] = NULL;
+    fp_site_suspend(b->site);
+    uint64_t end = mono() + 8 * NS;
+    while (mono() < end)
+        pump_hop(clients, end + NS);
+    CHECK(!verified(&ab) && fp_site_epoch(a->site) == 1);
+    clients[1] = b;
+    deadline = mono() + 12 * NS;
+    while (!verified(&ab) || !verified(&ba))
+        pump_hop(clients, deadline);
+    CHECK(fp_site_epoch(a->site) == 1);
+
+    /* Keep the old sockets open, so that nothing reports the loss. */
+    memcpy(hop.frozen, hop.fd, sizeof(hop.fd));
+    hop.fd[0] = hop.fd[1] = -1;
+    uint64_t lost = mono();
+    while (fp_site_epoch(a->site) != 2 || !verified(&ab) || !verified(&ba))
+        pump_hop(clients, lost + 9 * NS);
+    CHECK(mono() - lost > NS && fp_site_epoch(b->site) == 2);
+    for (int i = 0; i < 2; ++i) {
+        fp_site_mesh_free(clients[i]->site_mesh);
+        fp_site_destroy(clients[i]->site);
+        curl_multi_cleanup(clients[i]->multi);
+        free(clients[i]);
+        close(hop.frozen[i]);
+        close(hop.fd[i]);
+    }
+    close(hop.listener);
+    fp_crypto_clear(&ab.crypto);
+    fp_crypto_clear(&ba.crypto);
+}
+#endif
+
 static void test_window(void) {
     fp_site_window w;
     fp_site_window_reset(&w);
@@ -208,10 +337,14 @@ static void test_window(void) {
 
 int main(int argc, char **argv) {
     test_window();
+    test_liveness();
     CHECK(argc == 1 || argc == 9);
     CHECK(!curl_global_init(CURL_GLOBAL_DEFAULT));
     if (argc == 9) {
         interop(argv);
+#ifndef _WIN32
+        silence(argv);
+#endif
     } else {
         CURLM *multi = curl_multi_init();
         CHECK(multi);
