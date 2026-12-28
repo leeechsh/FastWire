@@ -207,7 +207,7 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_PUNCH_READY_WAIT (1500 * MS)
 #define UDP_PUNCH_ACK_WINDOW (2 * NS)
 #define UDP_PUNCH_CONFIRM_WAIT (250 * MS)
-#define UDP_PUNCH_MULTIPATH_WAIT (750 * MS)
+#define UDP_PUNCH_MULTIPATH_WAIT (2500 * MS) /* what arrives may not work in both directions */
 #define UDP_PUNCH_NOMINATE_WAIT (120 * MS)
 #define UDP_PUNCH_ARRAY 16
 #define UDP_PUNCH_ARRAY_LIMIT 384
@@ -638,6 +638,8 @@ typedef struct {
     unsigned peer_udp_hashed_pool_count;
     unsigned udp_candidate_count;
     op_socket udp_candidates[UDP_PUNCH_ARRAY_LIMIT];
+    uint8_t udp_low_ttl[(UDP_PUNCH_ARRAY_LIMIT + 7) / 8]; /* candidates that still open with a low TTL */
+    uint64_t udp_low_ttl_until;
     udp_blade_sample udp_sample;
     tcp_blade udp_pool_blades[TCP_POOL_ADDR_MAX];
     unsigned udp_pool_blade_count;
@@ -3524,6 +3526,8 @@ static void close_udp_candidates(tunnel *t) {
         }
     }
     t->udp_candidate_count = 0;
+    memset(t->udp_low_ttl, 0, sizeof(t->udp_low_ttl));
+    t->udp_low_ttl_until = 0;
 }
 static void probe_close_aux(nat_probe *p) {
     if (!p || !p->aux_opened)
@@ -11066,7 +11070,7 @@ static void publish_udp_blades(const fastp2p_client *c, tunnel *t, json_object *
         if (!blade->port || !valid_egress_v4(c, &blade->addr) ||
             op_addr_text(&blade->addr, text, sizeof(text)))
             continue;
-        if (t->verified_exits && blade->port != t->local_port)
+        if (t->verified_exits && blade->port != t->mapped_port)
             preserved = false;
         json_object_array_add(ublades, json_object_new_string(text));
         json_object_array_add(ublades, json_object_new_int((int32_t)blade->port));
@@ -11107,9 +11111,9 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
         op_ju(j, "symUp", 1);
         op_ju(j, "symSplit", 1);
         publish_udp_blades(c, t, j);
-        /* Withdraw the sender preference after two misses. Both peers then
-         * use the same ordered planner, including peers running 0.3.0. */
-        if (t->local_port == t->mapped_port && !(t->mapping_misses & 2u)) {
+        /* Every witness saw this one port, whether or not it is our local one.
+         * Withdraw the sender preference after two misses. */
+        if (!(t->mapping_misses & 2u)) {
             t->udp_own_addr_only = 1;
             op_ju(j, "udpAddrOnly", 1);
         }
@@ -23982,6 +23986,29 @@ static void prove_address(fastp2p_client *c, int ti, const op_addr *to, uint64_t
     if (!t->way)
         close_tunnel(c, ti, "peer address cannot be used");
 }
+/* Some firewalls judge a flow by its first packet. When that one comes from
+ * outside they drop it, and with it all that follow from there, even after
+ * their own side has sent. So the packet that opens our NAT must not get as far
+ * as the firewall of the peer. How far that is nobody tells us: the sockets try
+ * the likely distances. Every fourth opens in the ordinary way, for networks
+ * where a low TTL does not get out at all. */
+#define UDP_LOW_TTL_HOLD (2 * NS)
+static void udp_low_ttl_start(tunnel *t, uint64_t now) {
+    static const uint8_t distances[] = {6, 8, 4, 7, 5, 9, 10};
+    unsigned n = 0;
+    for (unsigned i = 0; i < t->udp_candidate_count; ++i)
+        if (i % 4 != 3 && !op_set_ip_ttl(t->udp_candidates[i], distances[n++ % sizeof(distances)]))
+            t->udp_low_ttl[i / 8] |= (uint8_t)(1u << (i % 8));
+    t->udp_low_ttl_until = now + UDP_LOW_TTL_HOLD;
+}
+/* The peer has reached this socket, or it did not help. */
+static void udp_low_ttl_end(tunnel *t, unsigned slot) {
+    unsigned i = slot - 1;
+    if (!slot || !(t->udp_low_ttl[i / 8] >> (i % 8) & 1u))
+        return;
+    t->udp_low_ttl[i / 8] &= (uint8_t)~(1u << (i % 8));
+    (void)op_set_ip_ttl(t->udp_candidates[i], socket_default_ip_ttl(t->fd));
+}
 static void udp_punch_commit(fastp2p_client *c, int ti, unsigned slot, const op_addr *from,
                              json_object *message, uint64_t now) {
     tunnel *t = &c->tunnels[ti];
@@ -23992,6 +24019,7 @@ static void udp_punch_commit(fastp2p_client *c, int ti, unsigned slot, const op_
                  (unsigned long long)((now - t->punch_started) / MS));
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
     }
+    udp_low_ttl_end(t, slot);
     op_socket fd = slot ? t->udp_candidates[slot - 1] : t->fd;
     if (slot) {
         op_close(t->fd);
@@ -24142,6 +24170,7 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
                 json_object_put(reply);
             if (id != t->id)
                 continue;
+            udp_low_ttl_end(t, slot);
             /* A late STUN response on this same socket is not peer progress.
              * Only a validated punch for this tunnel can suppress a retry. */
             if (!t->punch_rx_logged) {
@@ -24555,6 +24584,11 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
         udp_path_retry(t, t->feedback, t->feedback_count, 0, message, now);
     }
     udp_micro_pace_drain(t, message, now, 0);
+    if (t->udp_low_ttl_until && now >= t->udp_low_ttl_until) {
+        t->udp_low_ttl_until = 0;
+        for (unsigned slot = 1; slot <= t->udp_candidate_count; ++slot)
+            udp_low_ttl_end(t, slot);
+    }
     int first = !t->punch_next;
     if (!first && t->udp_sub0_seen && t->udp_sub0_slot <= t->udp_candidate_count) {
         if (now >= t->punch_next) {
@@ -24946,6 +24980,8 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
                     open_udp_birthday_candidates(c, t);
             } else if (t->udp_punch_kind == 2)
                 open_udp_candidates(c, t);
+            if (!t->lan && !peer_is_local(&peer))
+                udp_low_ttl_start(t, now);
         }
         if (t->path_check && !first && burst && blade_sym_rx && !blade_multiseq_rx &&
             !t->udp_pool_degraded && t->udp_candidate_count < 16u)

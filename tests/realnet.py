@@ -19,6 +19,8 @@ Each pair makes `count` calls in both directions with each engine, in turns, so
 that both meet the same network. Every call is a new process with a new name and
 key. Devices in `only_answer` make no calls.
 
+`"engines": ["new"]` leaves the old one out.
+
 `keep` > 0 instead cuts the addresses of a session that often, with the new
 engine only, and times its recovery. It needs cut.so in `dir`, see tests/cut.c.
 """
@@ -77,7 +79,7 @@ def main():
     ca = Path(plan["ca"]).read_text()
     used = {n for r in plan["rounds"] for pair in r for n in pair}
     stamp = f"{int(time.time()) % 100000:05d}"
-    engines = ENGINES[1:] if plan.get("keep") else ENGINES
+    engines = plan.get("engines") or (ENGINES[1:] if plan.get("keep") else ENGINES)
     answerers, results, lock = [], [], threading.Lock()
 
     def call(pair, a, b, engine, number):
