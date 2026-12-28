@@ -1548,8 +1548,14 @@ static void test_opening_ttl(void) {
     }
     int got = 0;
     char b[64];
-    while (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0)
-        ++got;
+    /* Even here they take a moment, and none may follow. */
+    for (uint64_t end = mono() + 2 * NS, quiet = 0; mono() < end && (!quiet || mono() < quiet);)
+        if (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0)
+            ++got;
+        else if (got < expected)
+            op_sleep_ms(1);
+        else if (!quiet)
+            quiet = mono() + 20 * MS;
     assert(got == expected);
     for (unsigned i = 0; i < 8; ++i)
         op_close(t->udp_candidates[i]);
