@@ -1376,15 +1376,18 @@ static int flush_packets(opq *q) {
         return 0;
     uint64_t now = now_ns();
     sample_rate(q, now);
-    if (ngtcp2_conn_get_expiry(q->conn) <= now) {
+    uint64_t due = ngtcp2_conn_get_expiry(q->conn);
+    if (due <= now) {
         uint64_t pto = ngtcp2_conn_get_pto(q->conn);
         int rv = ngtcp2_conn_handle_expiry(q->conn, now);
         if (rv)
             return fail(q, "QUIC timer", rv);
         /* Timeout probes carry the next datagram. If only large ones wait, a
-         * narrow path drops every probe too, and nothing would ever move. */
-        if (q->ops && q->tx_mtu > OPQ_MTU_FALLBACK && q->big_dg_since && now > q->big_dg_since + 2 * pto &&
-            now > q->last_rx_ns + pto) {
+         * narrow path drops every probe too, and nothing would ever move.
+         * Judged at the time the timer was due: if this thread stalled, the
+         * ACKs may be waiting in the socket. */
+        if (q->ops && q->tx_mtu > OPQ_MTU_FALLBACK && q->big_dg_since && due > q->big_dg_since + 2 * pto &&
+            due > q->last_rx_ns + pto) {
             q->tx_mtu = OPQ_MTU_FALLBACK;
             q->big_dg_since = 0;
         }
