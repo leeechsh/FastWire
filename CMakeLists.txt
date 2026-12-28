@@ -92,6 +92,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
+  core/pathset/fp_pathset.c src/conn.c
   src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
@@ -110,7 +111,7 @@ endif()
 if(FASTP2P_MOBILE_PROFILE)
   target_compile_definitions(fastp2p PRIVATE FASTP2P_MOBILE_PROFILE)
 endif()
-target_include_directories(fastp2p PRIVATE core/peer core/path core/relay)
+target_include_directories(fastp2p PRIVATE core/peer core/path core/pathset core/relay)
 target_include_directories(fastp2p PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(fastp2p PRIVATE fastp2p_quic fastp2p_port_mapping ${FASTP2P_WEB_TARGET} ${FASTP2P_JSON_TARGET} ${FASTP2P_CRYPTO_TARGET})
 set_target_properties(fastp2p PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 1)
@@ -136,12 +137,12 @@ if(FASTP2P_BUILD_ENGINE)
   # The engine linked into a program. Users see the public headers only.
   add_library(fastp2p_engine STATIC ${FASTP2P_CORE_SOURCES})
   target_compile_definitions(fastp2p_engine PUBLIC FASTP2P_STATIC PRIVATE FASTP2P_BUILTIN_TRUST)
-  target_include_directories(fastp2p_engine PUBLIC include PRIVATE src common core/path core/peer core/relay)
+  target_include_directories(fastp2p_engine PUBLIC include PRIVATE src common core/path core/pathset core/peer core/relay)
   target_link_libraries(fastp2p_engine PRIVATE fastp2p_quic fastp2p_port_mapping fastp2p_bootstrap
     ${FASTP2P_WEB_TARGET} ${FASTP2P_JSON_TARGET} ${FASTP2P_CRYPTO_TARGET})
   # White-box tests compile engine sources. Applications must not use this.
   add_library(fastp2p_internal INTERFACE)
-  target_include_directories(fastp2p_internal INTERFACE include src common core/path core/peer core/relay)
+  target_include_directories(fastp2p_internal INTERFACE include src common core/path core/pathset core/peer core/relay)
   target_link_libraries(fastp2p_internal INTERFACE fastp2p_engine fastp2p_quic fastp2p_port_mapping fastp2p_bootstrap
     ${FASTP2P_WEB_TARGET} ${FASTP2P_JSON_TARGET} ${FASTP2P_CRYPTO_TARGET})
   if(WIN32)
@@ -192,15 +193,15 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
     endforeach()
     # They measure rates, so other tests must not take the processor.
     set_tests_properties(session-rate session-datagrams PROPERTIES RUN_SERIAL ON)
-    # One connection that moves between two simulated paths.
-    add_executable(test-path-switch tests/test_path_switch.c src/session.c src/session_key.c)
-    target_compile_definitions(test-path-switch PRIVATE FASTP2P_STATIC)
-    target_link_libraries(test-path-switch PRIVATE fastp2p_quic Threads::Threads)
-    target_include_directories(test-path-switch PRIVATE include src common)
-    foreach(case planned planned-tcp blackhole blackhole-tcp client-cut server-cut dead-candidate
-                 outage-3 outage-14 flapping old-id removed forged)
-      add_test(NAME path-${case} COMMAND test-path-switch ${case})
-      set_tests_properties(path-${case} PROPERTIES TIMEOUT 60)
+    # One connection that moves between two simulated carriers.
+    add_executable(test-conn tests/test_conn.c src/session.c src/session_key.c core/pathset/fp_pathset.c)
+    target_compile_definitions(test-conn PRIVATE FASTP2P_STATIC)
+    target_link_libraries(test-conn PRIVATE fastp2p_quic Threads::Threads)
+    target_include_directories(test-conn PRIVATE include src common core/pathset)
+    foreach(case planned planned-tcp blackhole blackhole-tcp client-cut server-cut narrow outage-3 outage-14
+                 flapping old-id removed forged echoed too-long restart again idle identity)
+      add_test(NAME conn-${case} COMMAND test-conn ${case})
+      set_tests_properties(conn-${case} PROPERTIES TIMEOUT 60)
     endforeach()
   endif()
   # The subnet proxy packet engine is portable, even without a Wintun adapter.

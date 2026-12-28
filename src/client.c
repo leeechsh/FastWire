@@ -3754,7 +3754,7 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     }
     if (t->relay_link >= 0)
         release_relay(c, index);
-    fp_link_free(t->sessions, reason);
+    fp_link_free(t->sessions, FASTP2P_EUNREACH, reason);
     t->sessions = NULL;
     if (t->quic)
         opq_free(t->quic);
@@ -28002,7 +28002,7 @@ static bool service_sessions(fastp2p_client *c, tunnel *t, uint64_t now) {
             return false;
     }
     fp_link_service(t->sessions, t->lan || op_addr_private(&t->peer_addr) ? FASTP2P_PATH_LAN
-                                                                          : FASTP2P_PATH_DIRECT, now);
+                                                                          : FASTP2P_PATH_DIRECT, 0, now);
     return fp_link_busy(t->sessions);
 }
 static void flush_dirty_tunnels(fastp2p_client *c) {

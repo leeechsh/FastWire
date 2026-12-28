@@ -28,6 +28,8 @@ int opq_step(opq *q);
 int opq_flush_tx(opq *q);
 int opq_write(opq *q, const void *data, size_t length);
 size_t opq_read(opq *q, void *data, size_t capacity);
+/* All of it at once, or nothing yet. */
+int opq_read_whole(opq *q, void *data, size_t size);
 size_t opq_max_datagram(const opq *q);
 int opq_write_datagram(opq *q, const void *data, size_t length);
 size_t opq_read_datagram(opq *q, void *data, size_t capacity);
@@ -110,7 +112,8 @@ typedef struct {
 opq *opq_new_routed(const opq_path *first, int server, const char *tls_host);
 /* 1 if the packet is new and from the peer, 0 if ignored, -1 if the connection
  * ended. That 1 does not prove that our own packets arrive. A server learns a
- * path from the first such packet, and later answers through it. */
+ * path from the first such packet, and later answers through it. An id stays
+ * with the user it was first seen with. */
 int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t length);
 /* Client only. Traffic moves once the new path has answered, or at once if
  * immediate. Use that when the current path is dead: the server cannot answer
@@ -121,8 +124,9 @@ int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t
 int opq_path_migrate(opq *q, const opq_path *path, int immediate);
 /* Of the latest move only: 0 pending, 1 validated, -1 failed. */
 int opq_path_result(const opq *q, uint32_t id);
-uint32_t opq_path_current(const opq *q);
-/* The carrier is gone: its send is never called again. */
-void opq_path_remove(opq *q, uint32_t id);
+/* The path in use. Its user is NULL once that was removed. */
+const opq_path *opq_path_current(const opq *q);
+/* The carrier that user stands for is gone: no path with it is used again. */
+void opq_path_remove(opq *q, const void *user);
 void opq_free(opq *q);
 #endif

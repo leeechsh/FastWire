@@ -5,7 +5,7 @@
 #include <openssl/evp.h>
 #include <stdbool.h>
 
-/* Application sessions over a direct tunnel's QUIC connection.
+/* Application sessions over one QUIC connection.
  *
  * The hub outlives its client: handles keep it alive, so a late release is
  * safe. One lock covers all state. Application threads only touch queues and
@@ -35,7 +35,16 @@ void fp_hub_fail(fp_session_hub *, const char *peer, int code, const char *reaso
 /* q must be ready and its peer authenticated. Free the link before q.
  * self and peer are node names as the gateway knows them. */
 fp_session_link *fp_link_new(fp_session_hub *, opq *q, const char *self, const char *peer, bool server);
-void fp_link_free(fp_session_link *, const char *reason);
-void fp_link_service(fp_session_link *, fastp2p_path_kind path, uint64_t now);
+void fp_link_free(fp_session_link *, int code, const char *reason);
+/* Before freeing a link that failed: sessions whose request the peer has not
+ * answered wait for the next link instead of ending. */
+void fp_link_requeue(fp_session_link *);
+/* route: changes whenever traffic moves to another way of the same kind. */
+void fp_link_service(fp_session_link *, fastp2p_path_kind path, uint32_t route, uint64_t now);
+/* The longest silence, in ns, that any session on the link wants to outlive. */
+uint64_t fp_link_grace(fp_session_link *);
+/* Whether the link is without a working path, and how long it has been silent.
+ * Sessions change to RECOVERING and back, or end when their time is over. */
+void fp_link_recover(fp_session_link *, bool recovering, uint64_t silent);
 bool fp_link_busy(fp_session_link *);
 #endif

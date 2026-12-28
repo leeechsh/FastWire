@@ -742,12 +742,18 @@ opq *opq_new_routed(const opq_path *first, int server, const char *tls_host) {
                                        server, 1, NULL, tls_host, first)
                               : NULL;
 }
-void opq_path_remove(opq *q, uint32_t id) {
-    struct opq_route *r = q ? route_by_id(q, id) : NULL;
-    if (r && id == q->route_current)
-        r->path.send = NULL; /* packets are lost until the connection moves */
-    else if (r)
-        memset(r, 0, sizeof(*r));
+void opq_path_remove(opq *q, const void *user) {
+    for (unsigned i = 0; q && user && i < OPQ_ROUTES; ++i) {
+        struct opq_route *r = &q->routes[i];
+        if (r->path.user != user)
+            continue;
+        if (r->path.id != q->route_current) {
+            memset(r, 0, sizeof(*r));
+        } else { /* packets are lost until the connection moves */
+            r->path.send = NULL;
+            r->path.user = NULL;
+        }
+    }
 }
 int opq_path_migrate(opq *q, const opq_path *path, int immediate) {
     if (!q || !q->routed || q->server || !q->ready || q->failed || !path_usable(path) ||
@@ -774,8 +780,9 @@ int opq_path_migrate(opq *q, const opq_path *path, int immediate) {
 int opq_path_result(const opq *q, uint32_t id) {
     return q && id && q->path_result_id == id ? q->path_result : 0;
 }
-uint32_t opq_path_current(const opq *q) {
-    return q ? q->route_current : 0;
+const opq_path *opq_path_current(const opq *q) {
+    const struct opq_route *r = q && q->routed ? route_by_id((opq *)q, q->route_current) : NULL;
+    return r ? &r->path : NULL;
 }
 int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t length) {
     if (!q || !q->routed || q->failed || !path_usable(from) || !packet || !length ||
@@ -783,6 +790,9 @@ int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t
         return 0;
     /* A client chose every id itself. The handshake stays on its first path. */
     if (from->id != q->route_current && (!q->ready || (!q->server && !route_by_id(q, from->id))))
+        return 0;
+    const struct opq_route *known = route_by_id(q, from->id);
+    if (known && known->path.user != from->user)
         return 0;
     if (!q->conn) {
         if (!opq_is_initial(packet, length))
@@ -1783,6 +1793,9 @@ size_t opq_read(opq *q, void *data, size_t cap) {
         }
     }
     return n;
+}
+int opq_read_whole(opq *q, void *data, size_t size) {
+    return q && q->rxlen >= size && opq_read(q, data, size) == size;
 }
 size_t opq_pending(const opq *q) {
     return q ? q->pending : 0;

@@ -10,6 +10,9 @@
 #define CONNECT_DEFAULT (20 * NS)
 #define ACCEPT_WINDOW (60 * NS)
 #define ID_COOLDOWN (3 * NS)
+#define RECOVER_DEFAULT (15 * NS)
+#define RECOVER_MAX_MS 45000u
+#define RECOVER_UNIT_MS 250u /* on the wire */
 #define SPLIT_WAIT (200 * MS)
 #define SPLIT_SLOTS 64
 #define CHUNK_MAX 65536u
@@ -156,6 +159,8 @@ struct fastp2p_session {
     int state;
     bool incoming, queued, direct_only;
     bool send_accept, closing, close_sent, remote_closed;
+    bool recovering; /* reported while the state is OPEN */
+    uint64_t grace;  /* the longest silence it outlives, equal on both ends */
     char peer[32], service[FASTP2P_SERVICE_MAX];
     uint8_t hello[FASTP2P_HELLO_MAX];
     size_t hello_size;
@@ -199,6 +204,7 @@ struct fp_session_link {
     uint8_t binding[32]; /* exported from this connection's TLS secrets */
     uint64_t created, cooling[256];
     uint8_t next_id;
+    uint32_t route;
     unsigned picks;
     stream *streams, *last;
     /* Owner thread only: the datagram handed to QUIC, taken off its queue. */
@@ -329,6 +335,7 @@ static session *session_new(fp_session_hub *h, const char *peer, const char *ser
     s->hub = h;
     ++h->refs;
     s->refs = 1; /* hub->sessions */
+    s->grace = RECOVER_DEFAULT;
     cond_init(&s->cond);
     snprintf(s->peer, sizeof(s->peer), "%s", peer);
     snprintf(s->service, sizeof(s->service), "%s", service);
@@ -540,6 +547,7 @@ static fastp2p_listener *find_listener(session *s) {
 static void send_request(session *s) {
     uint8_t body[2 + FASTP2P_SERVICE_MAX + FASTP2P_HELLO_MAX] = {0};
     size_t n = strlen(s->service);
+    body[0] = (uint8_t)(s->grace / (RECOVER_UNIT_MS * MS));
     body[1] = (uint8_t)n;
     memcpy(body + 2, s->service, n);
     memcpy(body + 2 + n, s->hello, s->hello_size);
@@ -662,7 +670,7 @@ static void got_key_answer(session *s, const uint8_t *body, size_t size) {
 static void got_request(session *s, const uint8_t *body, size_t size) {
     if (!s->incoming || s->state != FASTP2P_SESSION_CONNECTING || size < 2 ||
         !body[1] || body[1] >= FASTP2P_SERVICE_MAX || size < 2u + body[1] ||
-        size - 2u - body[1] > FASTP2P_HELLO_MAX) {
+        size - 2u - body[1] > FASTP2P_HELLO_MAX || body[0] > RECOVER_MAX_MS / RECOVER_UNIT_MS) {
         mark_closed(s, FASTP2P_EINVAL, "invalid session request");
         return;
     }
@@ -672,6 +680,7 @@ static void got_request(session *s, const uint8_t *body, size_t size) {
         key_failed(s, "the request does not match the device key");
         return;
     }
+    s->grace = body[0] * RECOVER_UNIT_MS * MS;
     memcpy(s->service, body + 2, body[1]);
     s->service[body[1]] = 0;
     s->hello_size = size - 2u - body[1];
@@ -1347,7 +1356,7 @@ void fp_hub_fail(fp_session_hub *h, const char *peer, int code, const char *reas
             mark_closed(s, code, reason);
     unlock(&h->lock);
 }
-static void link_stats(fp_session_link *l, fastp2p_path_kind path) {
+static void link_stats(fp_session_link *l, fastp2p_path_kind path, uint32_t route) {
     opq_stats q;
     if (opq_get_stats(l->q, &q))
         return;
@@ -1356,9 +1365,11 @@ static void link_stats(fp_session_link *l, fastp2p_path_kind path) {
     uint32_t efficient = max > DG_HEAD ? (uint32_t)(max - DG_HEAD) : 0;
     if (efficient > FASTP2P_DATAGRAM_MAX)
         efficient = FASTP2P_DATAGRAM_MAX;
-    bool changed = s->path != path || s->datagram_efficient != efficient;
-    if (s->path != path)
+    bool moved = s->path != path || l->route != route;
+    bool changed = moved || s->datagram_efficient != efficient;
+    if (moved)
         ++s->path_epoch;
+    l->route = route;
     s->path = path;
     s->transport = FASTP2P_TRANSPORT_QUIC;
     s->datagrams_native = 1;
@@ -1398,7 +1409,66 @@ fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *self, const 
     unlock(&h->lock);
     return l;
 }
-void fp_link_free(fp_session_link *l, const char *reason) {
+void fp_link_requeue(fp_session_link *l) {
+    if (!l)
+        return;
+    lock(&l->hub->lock);
+    for (session *s = l->hub->sessions; s; s = s->next)
+        if (s->link == l && !s->incoming && s->state == FASTP2P_SESSION_CONNECTING) {
+            session_detach(s, 0);
+            s->requested = false;
+            s->key_step = KEY_NONE;
+            s->ctl_size = 0;
+        }
+    unlock(&l->hub->lock);
+}
+uint64_t fp_link_grace(fp_session_link *l) {
+    uint64_t grace = 0;
+    bool any = false;
+    lock(&l->hub->lock);
+    for (session *s = l->hub->sessions; s; s = s->next)
+        if (s->link == l && s->state != FASTP2P_SESSION_CLOSED) {
+            any = true;
+            grace = s->grace > grace ? s->grace : grace;
+        }
+    unlock(&l->hub->lock);
+    return any ? grace : RECOVER_DEFAULT;
+}
+void fp_link_recover(fp_session_link *l, bool recovering, uint64_t silent) {
+    lock(&l->hub->lock);
+    for (session *s = l->hub->sessions; s; s = s->next) {
+        if (s->link != l || s->state == FASTP2P_SESSION_CLOSED)
+            continue;
+        /* A request that is still on its way has its own deadline. */
+        if (recovering && silent >= s->grace && s->state != FASTP2P_SESSION_CONNECTING) {
+            mark_closed(s, FASTP2P_EUNREACH, "the connection was lost");
+            continue;
+        }
+        if (s->recovering == recovering)
+            continue;
+        s->recovering = recovering;
+        /* Old pictures and movements must not be played back later. */
+        if (recovering && l->current_session == s) {
+            ++l->current_channel->discarded;
+            free(l->current);
+            l->current = NULL;
+            l->current_session = NULL;
+        }
+        for (unsigned i = 0; i < 256; ++i) {
+            channel *ch = s->channels[i];
+            if (!ch || ch->kind != FASTP2P_CHANNEL_DATAGRAM)
+                continue;
+            if (recovering)
+                ch->discarded += dq_clear(&ch->out);
+            else
+                room(s, ch, ch->out.bytes);
+        }
+        if (s->state == FASTP2P_SESSION_OPEN)
+            raise_event(s, FASTP2P_ON_RECOVERY);
+    }
+    unlock(&l->hub->lock);
+}
+void fp_link_free(fp_session_link *l, int code, const char *reason) {
     if (!l)
         return;
     fp_session_hub *h = l->hub;
@@ -1407,7 +1477,7 @@ void fp_link_free(fp_session_link *l, const char *reason) {
     for (session *s = h->sessions; s; s = s->next)
         if (s->link == l) {
             session_detach(s, 0);
-            mark_closed(s, FASTP2P_EUNREACH, reason ? reason : "connection closed");
+            mark_closed(s, code, reason ? reason : "connection closed");
         }
     for (fp_session_link **p = &h->links; *p; p = &(*p)->next)
         if (*p == l) {
@@ -1444,10 +1514,10 @@ static void session_service(session *s, uint64_t now) {
     }
     session_detach(s, now);
 }
-void fp_link_service(fp_session_link *l, fastp2p_path_kind path, uint64_t now) {
+void fp_link_service(fp_session_link *l, fastp2p_path_kind path, uint32_t route, uint64_t now) {
     fp_session_hub *h = l->hub;
     lock(&h->lock);
-    link_stats(l, path);
+    link_stats(l, path, route);
     for (session *s = h->sessions; s; s = s->next)
         if (s->link == l)
             session_service(s, now);
@@ -1500,7 +1570,8 @@ int fastp2p_session_connect(fastp2p_client *c, const fastp2p_connect_options *o,
     fp_session_hub *h = c ? fp_client_hub(c) : NULL;
     if (!h || !out || !o || o->struct_size < sizeof(*o) || !o->peer_node || !*o->peer_node ||
         strlen(o->peer_node) >= 32 || !service_valid(o->service) || (o->hello_size && !o->hello) ||
-        (o->flags & ~(FASTP2P_CONNECT_NO_RELAY | FASTP2P_CONNECT_REQUIRE_KEY)))
+        (o->flags & ~(FASTP2P_CONNECT_NO_RELAY | FASTP2P_CONNECT_REQUIRE_KEY | FASTP2P_CONNECT_NO_RECOVERY)) ||
+        o->recover_ms > RECOVER_MAX_MS || (o->recover_ms && (o->flags & FASTP2P_CONNECT_NO_RECOVERY)))
         return FASTP2P_EINVAL;
     if (o->hello_size > FASTP2P_HELLO_MAX)
         return FASTP2P_EMSGSIZE;
@@ -1514,6 +1585,10 @@ int fastp2p_session_connect(fastp2p_client *c, const fastp2p_connect_options *o,
         if (o->hello_size)
             memcpy(s->hello, o->hello, o->hello_size);
         s->hello_size = o->hello_size;
+        if (o->flags & FASTP2P_CONNECT_NO_RECOVERY)
+            s->grace = 0;
+        else if (o->recover_ms)
+            s->grace = (o->recover_ms + RECOVER_UNIT_MS - 1) / RECOVER_UNIT_MS * RECOVER_UNIT_MS * MS;
         s->need_key = need;
         s->pinned = o->expected_key != NULL;
         if (s->pinned)
@@ -1655,7 +1730,7 @@ int fastp2p_session_accept(fastp2p_session *s) {
 }
 int fastp2p_session_wait(fastp2p_session *s, unsigned mask, int timeout_ms) {
     const unsigned lasting = FASTP2P_ON_PENDING | FASTP2P_ON_OPEN | FASTP2P_ON_CLOSED;
-    if (!s || !mask || mask > 63)
+    if (!s || !mask || mask > 127)
         return FASTP2P_EINVAL;
     uint64_t end = until(timeout_ms);
     int rc;
@@ -1695,7 +1770,8 @@ int fastp2p_session_get_info(fastp2p_session *s, fastp2p_session_info *out) {
     lock(&s->hub->lock);
     memset(out, 0, sizeof(*out));
     out->struct_size = size;
-    out->state = (fastp2p_session_state)s->state;
+    out->state = s->recovering && s->state == FASTP2P_SESSION_OPEN ? FASTP2P_SESSION_RECOVERING
+                                                                    : (fastp2p_session_state)s->state;
     out->incoming = s->incoming;
     strcpy(out->peer_node, s->peer);
     if (s->key_step == KEY_DONE) {
@@ -1828,6 +1904,10 @@ int fastp2p_datagram_send(fastp2p_session *s, uint8_t id, const fastp2p_slice *p
         rc = FASTP2P_ECLOSED;
     else if (ch && s->state != FASTP2P_SESSION_OPEN)
         rc = FASTP2P_ESTATE;
+    if (!rc && s->recovering) {
+        ch->want_room = true;
+        rc = FASTP2P_EAGAIN;
+    }
     uint64_t now = mono();
     for (; !rc && done < count; ++done) {
         const fastp2p_slice *x = &p[done];

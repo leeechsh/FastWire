@@ -86,7 +86,10 @@ typedef enum {
     FASTP2P_SESSION_CONNECTING = 0,
     FASTP2P_SESSION_PENDING = 1, /* 链路和身份已就绪，等待被控方 accept */
     FASTP2P_SESSION_OPEN = 2,
-    FASTP2P_SESSION_CLOSED = 3
+    FASTP2P_SESSION_CLOSED = 3,
+    /* 线路断了，引擎正在恢复。流照常写入，队列满后等待；数据报返回 EAGAIN。
+     * 恢复后回到 OPEN，不需要重新 accept 或核对身份。超过恢复时限则为 CLOSED，代码 EUNREACH。 */
+    FASTP2P_SESSION_RECOVERING = 4
 } fastp2p_session_state;
 
 typedef struct {
@@ -104,7 +107,7 @@ typedef struct {
 
 typedef struct {
     size_t struct_size;
-    uint64_t path_epoch;          /* 每次换路加一 */
+    uint64_t path_epoch;          /* 每次换路加一，类型不变时也加 */
     fastp2p_path_kind path;
     fastp2p_transport transport;
     int datagrams_native;         /* 0 = 数据报借可靠流传送，丢包时会一起等待 */
@@ -122,8 +125,9 @@ typedef struct {
 
 enum {
     FASTP2P_CONNECT_NO_RELAY = 1u,    /* 只用局域网或直连 */
-    FASTP2P_CONNECT_REQUIRE_KEY = 2u  /* 对端没有设备密钥时以 EUNSUPPORTED 失败，不退回网关担保。
+    FASTP2P_CONNECT_REQUIRE_KEY = 2u, /* 对端没有设备密钥时以 EUNSUPPORTED 失败，不退回网关担保。
                                          本机没有设置密钥时 connect 返回 ESTATE。expected_key 隐含此项 */
+    FASTP2P_CONNECT_NO_RECOVERY = 4u  /* 线路一断就结束，不等待恢复。不能与 recover_ms 同用 */
 };
 typedef struct {
     size_t struct_size;
@@ -132,6 +136,8 @@ typedef struct {
     const uint8_t *expected_key; /* 32 字节，或 NULL 表示首次连接 */
     unsigned flags;
     unsigned timeout_ms;         /* 0 = 20000。只限建立链路，等待对方 accept 另有 60 秒 */
+    unsigned recover_ms;         /* 线路断开后最多等待多久，两端相同。0 = 15000，最大 45000，
+                                    按 250 向上取整。短于约 2.4 秒时，来不及寻找新线路 */
     const void *hello;           /* 双方都有密钥时，互验通过后才发出。对方 accept 前可读。
                                     首次连接尚未核对短码，不要放密码 */
     size_t hello_size;
@@ -169,7 +175,8 @@ enum {
     FASTP2P_ON_PATH = 4u,     /* 线路或 datagram_efficient 变化，应重新读取 stats */
     FASTP2P_ON_READABLE = 8u, /* 至少一个通道有数据 */
     FASTP2P_ON_WRITABLE = 16u,/* 曾返回 EAGAIN 的通道降到低水位 */
-    FASTP2P_ON_PENDING = 32u  /* 身份已就绪，可读取 peer_key 和 pairing_code */
+    FASTP2P_ON_PENDING = 32u, /* 身份已就绪，可读取 peer_key 和 pairing_code */
+    FASTP2P_ON_RECOVERY = 64u /* 进入或离开 RECOVERING，应重新读取 info */
 };
 /* [任意线程]。等待 mask 中的任一事件，返回发生的事件位（正数）或错误码。
  * PENDING、OPEN 和 CLOSED 一经发生就持续报告，其余在返回后清除。CLOSED 总会被报告。 */
@@ -225,7 +232,7 @@ typedef struct {
 } fastp2p_slice;
 
 /* 数据报。按顺序提交 count 个，*queued 返回已进入队列的个数。
- * 全部入队返回 OK，队列满返回 EAGAIN，单个超过 1280 返回 EMSGSIZE。
+ * 全部入队返回 OK，队列满或线路正在恢复时返回 EAGAIN，单个超过 1280 返回 EMSGSIZE。
  * 函数返回后缓冲区即可复用。同一通道内引擎不改变顺序，也不因长度调整优先级。
  * 入队不表示送达。 */
 FASTP2P_API int fastp2p_datagram_send(fastp2p_session *, uint8_t channel, const fastp2p_slice *,

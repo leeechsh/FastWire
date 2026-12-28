@@ -297,18 +297,22 @@ void fp_pathset_follow(fp_pathset *ps, uint32_t handle, uint64_t now) {
         make_current(ps, c, now);
 }
 
+static bool any(const fp_pathset *ps) {
+    for (unsigned i = 0; i < FP_PATHSET_MAX; ++i)
+        if (ps->c[i].handle)
+            return true;
+    return false;
+}
 fp_pathset_status fp_pathset_get(const fp_pathset *ps, uint64_t now) {
     fp_pathset_status s = {.silent = after(now, max(ps->proven, ps->busy_at))};
     if (!ps->busy)
         return s;
     const carrier *cur = find(ps, ps->current);
     s.suspect = !any_alive(ps, now);
-    s.seek = s.suspect;
-    for (unsigned i = 0; i < FP_PATHSET_MAX; ++i)
-        if (ps->c[i].handle && !stale(ps, &ps->c[i], now))
-            s.seek = false;
     /* A closed current carrier is no outage while another one can take over. */
     if (cur ? stale(ps, cur, now) : s.suspect || after(now, ps->gone_at) >= STALE)
         s.state = s.suspect && s.silent >= ps->grace ? FP_PATHSET_LOST : FP_PATHSET_RECOVERING;
+    /* With nothing left there is nothing to wait for. */
+    s.seek = s.suspect && (s.state != FP_PATHSET_UP || !any(ps));
     return s;
 }
