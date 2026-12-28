@@ -169,8 +169,42 @@ FASTP2P_API int fastp2p_client_add_forward(fastp2p_client *client, const fastp2p
  * are rejected.
  * Strings copied; listener lifetime matches add_forward. Existing ABI 1 is preserved. */
 FASTP2P_API int fastp2p_client_add_socks5(fastp2p_client *client, const fastp2p_socks5 *proxy, uint64_t *id);
+/* Owner thread, outside callbacks. The host owns storage of the 32-byte
+ * Ed25519 seed, scoped to a gateway/account. Set before start. The core
+ * retains its own key across reconnects and never persists a supplied seed. */
+FASTP2P_API int fastp2p_client_set_enrollment_seed(fastp2p_client *, const uint8_t *, size_t);
+/* Read-only UTF-8 JSON. *needed includes NUL. ELIMIT reports required size
+ * without partial output. Retry if the snapshot has grown. No credentials. */
+FASTP2P_API int fastp2p_client_snapshot(const fastp2p_client *, char *, size_t, size_t *needed);
+/* Request a heartbeat on an existing direct path to a named peer. */
+FASTP2P_API int fastp2p_client_probe_peer(fastp2p_client *, const char *peer);
+
+/* Optional mobile host mode on POSIX. Set once before start, then update
+ * on the owner thread. Increase the nonzero generation when egress changes.
+ * Loss of ONLINE or SUSPENDED releases transport resources. BACKGROUND and
+ * LOW_POWER only tune idle waits. Stop cancels all automatic resumption. */
+enum {
+    FASTP2P_MOBILE_ONLINE = 1u,
+    FASTP2P_MOBILE_BACKGROUND = 2u,
+    FASTP2P_MOBILE_LOW_POWER = 4u,
+    FASTP2P_MOBILE_SUSPENDED = 8u
+};
+FASTP2P_API int fastp2p_client_set_mobile_state(fastp2p_client *, uint64_t generation, unsigned flags);
+/* Opt into session-scoped gateway routes after setting the seed, before
+ * start. Only peer IPv4 /32s are accepted. Observe the epoch after step;
+ * install the corresponding snapshot routes, then confirm on the owner.
+ * A changed epoch invalidates any previous asynchronous completion. */
+FASTP2P_API int fastp2p_client_enable_mobile_vpn(fastp2p_client *);
+FASTP2P_API uint64_t fastp2p_client_route_epoch(const fastp2p_client *);
+FASTP2P_API int fastp2p_client_confirm_routes(fastp2p_client *, uint64_t epoch, int installed);
+
+/* The only cross-thread operation. Publish the client after mobile setup.
+ * Stop and join all producers before destroy. Wakes may coalesce. */
+FASTP2P_API int fastp2p_client_wake(fastp2p_client *);
+
 FASTP2P_API int fastp2p_client_start(fastp2p_client *client);
-/* Service once, waiting at most min(max_wait_ms, 10) milliseconds for WSS events.
+/* Service once, polling at most max_wait_ms (10 ms default cap,
+ * up to 250 ms when mobile and idle, 1000 ms when suspended).
  * Call repeatedly while running. Network/peer errors are reported via events;
  * reconnect is automatic. A zero wait is nonblocking. */
 FASTP2P_API int fastp2p_client_step(fastp2p_client *client, unsigned max_wait_ms);
