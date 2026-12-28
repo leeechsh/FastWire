@@ -1518,7 +1518,45 @@ static void test_private_proof(void) {
         }
     }
 }
+/* Each socket opens the way step by step, goes no further than its limit, and is
+ * ordinary again once the peer has answered or the time is over. */
+static void test_opening_ttl(void) {
+    static const int limits[] = {8, 7, 6, 8, 5, 7, 4};
+    tunnel *t = calloc(1, sizeof(*t));
+    op_addr peer = {0};
+    peer.len = (op_socklen)sizeof(peer.u.storage);
+    op_socket in = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(t && in >= 0 && !op_addr_socketname(in, &peer));
+    t->fd = socket_bound(1, "127.0.0.1", 0, 0);
+    t->udp_candidate_count = 8;
+    int ordinary = socket_default_ip_ttl(t->fd), expected = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        assert((t->udp_candidates[i] = socket_bound(1, "127.0.0.1", 0, 0)) >= 0);
+    json_object *message = json_object_new_object();
+    udp_low_ttl_start(t, &peer, message, 1);
+    for (unsigned i = 0; i < 8; ++i) {
+        int ttl = 0;
+        socklen_t n = sizeof(ttl);
+        assert(!getsockopt(t->udp_candidates[i], IPPROTO_IP, IP_TTL, &ttl, &n));
+        assert(ttl == (i < 7 ? limits[i] : ordinary));
+        expected += i < 7 ? limits[i] - UDP_LOW_TTL_FIRST : 0;
+        udp_low_ttl_end(t, i + 1);
+        assert(!getsockopt(t->udp_candidates[i], IPPROTO_IP, IP_TTL, &ttl, &n) && ttl == ordinary);
+    }
+    int got = 0;
+    char b[64];
+    while (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0)
+        ++got;
+    assert(got == expected);
+    for (unsigned i = 0; i < 8; ++i)
+        op_close(t->udp_candidates[i]);
+    op_close(t->fd);
+    op_close(in);
+    json_object_put(message);
+    free(t);
+}
 int main(void) {
+    test_opening_ttl();
     test_private_proof();
     test_peer_presence();
     test_update_handler();

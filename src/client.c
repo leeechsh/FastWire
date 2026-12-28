@@ -215,6 +215,7 @@ enum { TCP_PUNCH_AUTO, TCP_PUNCH_OPENER, TCP_PUNCH_DIALER };
 #define UDP_PUNCH_EXTRA_WINDOW 4
 #define UDP_BLADE_PROBES_MAX 16u
 #define UDP_BLADE_SAMPLE_DEADLINE_MS 600u
+#define UDP_OPEN_EXITS 4u /* addresses of a peer that every socket is opened for */
 #define UDP_POOL_WARM_WAIT (320 * MS)
 #define UDP_POOL_WARM_MIN 6u
 #define UDP_BLADE_ARRAY 64u
@@ -24095,17 +24096,34 @@ static void prove_address(fastp2p_client *c, int ti, const op_addr *to, uint64_t
 }
 /* Some firewalls judge a flow by its first packet. When that one comes from
  * outside they drop it, and with it all that follow from there, even after
- * their own side has sent. So the packet that opens our NAT must not get as far
- * as the firewall of the peer. How far that is nobody tells us: the sockets try
- * the likely distances. Every fourth opens in the ordinary way, for networks
- * where a low TTL does not get out at all. */
+ * their own side has sent. So the packets that open our NAT and firewall must
+ * not get as far as the firewall of the peer. How far that is nobody tells us.
+ * Each socket goes further step by step, up to a limit of its own, which it
+ * keeps until the peer has answered. Every eighth opens in the ordinary way,
+ * for networks where a low TTL does not get out at all. */
 #define UDP_LOW_TTL_HOLD (2 * NS)
-static void udp_low_ttl_start(tunnel *t, uint64_t now) {
-    static const uint8_t distances[] = {6, 8, 4, 7, 5, 9, 10};
-    unsigned n = 0;
-    for (unsigned i = 0; i < t->udp_candidate_count; ++i)
-        if (i % 4 != 3 && !op_set_ip_ttl(t->udp_candidates[i], distances[n++ % sizeof(distances)]))
-            t->udp_low_ttl[i / 8] |= (uint8_t)(1u << (i % 8));
+#define UDP_LOW_TTL_FIRST 3
+static void udp_low_ttl_start(tunnel *t, const op_addr *peer, json_object *message, uint64_t now) {
+    static const uint8_t limits[] = {8, 7, 6, 8, 5, 7, 4, 0};
+    op_addr to[1 + UDP_OPEN_EXITS] = {*peer};
+    unsigned targets = 1;
+    for (unsigned b = 0; b < t->peer_udp_blade_count && b < UDP_OPEN_EXITS; ++b)
+        if (!same_host(&t->peer_udp_blades[b].addr, peer)) {
+            to[targets] = t->peer_udp_blades[b].addr;
+            op_addr_set_port(&to[targets++], t->peer_udp_blades[b].port);
+        }
+    for (unsigned i = 0; i < t->udp_candidate_count; ++i) {
+        uint8_t limit = limits[i % sizeof(limits)];
+        if (!limit || op_set_ip_ttl(t->udp_candidates[i], UDP_LOW_TTL_FIRST))
+            continue;
+        t->udp_low_ttl[i / 8] |= (uint8_t)(1u << (i % 8));
+        /* What the caller sends next goes to the limit. */
+        for (uint8_t ttl = UDP_LOW_TTL_FIRST; ttl < limit; ++ttl) {
+            for (unsigned k = 0; k < targets; ++k)
+                (void)udp_packet(t->udp_candidates[i], &to[k], 4, 0, message);
+            (void)op_set_ip_ttl(t->udp_candidates[i], ttl + 1);
+        }
+    }
     t->udp_low_ttl_until = now + UDP_LOW_TTL_HOLD;
 }
 /* The peer has reached this socket, or it did not help. */
@@ -24398,14 +24416,20 @@ static void send_udp_candidate_blades(tunnel *t, const op_addr *peer,
     double elapsed_b = (t->peer_udp_blades_at && now > t->peer_udp_blades_at)
                            ? (double)(now - t->peer_udp_blades_at) / (double)NS
                            : 0.0;
-    for (unsigned i = 0; i < t->udp_candidate_count; ++i) {
-        unsigned bi = (i + (unsigned)t->sym_sprayed) % t->peer_udp_blade_count;
-        op_addr bdst = t->peer_udp_blades[bi].addr;
-        uint16_t bport = udp_blade_center_port(&t->peer_udp_blades[bi], elapsed_b);
-        op_addr_set_port(&bdst, bport);
-        if (!same_host(&bdst, peer) || bport != op_addr_port(peer))
-            udp_path_send(t, i + 1u, &bdst, message);
-    }
+    /* The first round opens our NAT and firewall. The peer may leave through any
+     * of its addresses, so each socket must be open for all of them: a firewall
+     * can shut out for good what comes before that, see udp_low_ttl_start(). */
+    unsigned each = !include_primary ? 1u
+                    : t->peer_udp_blade_count < UDP_OPEN_EXITS ? t->peer_udp_blade_count : UDP_OPEN_EXITS;
+    for (unsigned i = 0; i < t->udp_candidate_count; ++i)
+        for (unsigned k = 0; k < each; ++k) {
+            unsigned bi = (i + (unsigned)t->sym_sprayed + k) % t->peer_udp_blade_count;
+            op_addr bdst = t->peer_udp_blades[bi].addr;
+            uint16_t bport = udp_blade_center_port(&t->peer_udp_blades[bi], elapsed_b);
+            op_addr_set_port(&bdst, bport);
+            if (!same_host(&bdst, peer) || bport != op_addr_port(peer))
+                udp_path_send(t, i + 1u, &bdst, message);
+        }
     if (include_primary) {
         for (unsigned bi = 0; bi < t->peer_udp_blade_count; ++bi) {
             op_addr bdst = t->peer_udp_blades[bi].addr;
@@ -25088,7 +25112,7 @@ static void tick_udp_punch(fastp2p_client *c, int ti, uint64_t now) {
             } else if (t->udp_punch_kind == 2)
                 open_udp_candidates(c, t);
             if (!t->lan && !peer_is_local(&peer))
-                udp_low_ttl_start(t, now);
+                udp_low_ttl_start(t, &peer, message, now);
         }
         if (t->path_check && !first && burst && blade_sym_rx && !blade_multiseq_rx &&
             !t->udp_pool_degraded && t->udp_candidate_count < 16u)
