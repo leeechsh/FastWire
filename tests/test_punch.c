@@ -1,5 +1,6 @@
 /* Punch proofs, and two ends of peers.c over real sockets on this computer. */
 #include "peers.h"
+#include "keys.h"
 #include "proof.h"
 #include "wire.h"
 #include <fcntl.h>
@@ -63,12 +64,14 @@ static op_socket udp(op_addr *at) {
     CHECK(!fcntl(fd, F_SETFL, O_NONBLOCK) && !op_addr_socketname(fd, at));
     return fd;
 }
-static void up(end *e, const char *name) {
+static char bravo = 'b'; /* the key that bravo has now */
+static void up(end *e, const char *name, char key) {
     *e = (end){.listener = {-1, -1}, .name = name};
     CHECK(e->client.hub = fp_hub_new(wake, e));
     fp_hub_online(e->client.hub, true);
     fp_peers_options o = {.hub = e->client.hub, .self = e->name, .listeners = e->listener, .note = note, .user = e};
     CHECK(e->peers = fp_peers_new(&o));
+    CHECK(!fp_peers_set_key(e->peers, test_key(key)) && !fp_hub_set_key(e->client.hub, test_key(key)));
 }
 static void down(end *e) {
     fp_peers_free(e->peers);
@@ -144,7 +147,7 @@ static void release(void) {
 typedef struct { fp_attempt *a, *b; } pair;
 static pair punch(uint64_t id) {
     uint64_t now = op_monotonic_ns();
-    pair p = {fp_attempt_new(A.peers, "node-bravo", id, secret, true, now), fp_attempt_new(B.peers, "node-alpha", id, secret, false, now)};
+    pair p = {fp_attempt_new(A.peers, "node-bravo", test_public(bravo), id, secret, true, now), fp_attempt_new(B.peers, "node-alpha", test_public('a'), id, secret, false, now)};
     CHECK(p.a && p.b);
     return p;
 }
@@ -171,7 +174,7 @@ static void own_sockets(void) {
     uint32_t wa, wb;
     session();
     pair p = punch(11);
-    CHECK(!fp_attempt_new(A.peers, "node-bravo", 11, secret, true, 1)); /* one punch has one attempt */
+    CHECK(!fp_attempt_new(A.peers, "node-bravo", test_public(bravo), 11, secret, true, 1)); /* one punch has one attempt */
     CHECK(!fp_attempt_connection(p.a) && !connected(&A, "node-bravo"));
     open_way(p, &wa, &wb);
     spend(200);
@@ -225,7 +228,7 @@ static void same_address(void) {
     op_socket fd = udp(&a);
     fp_attempt *t[3];
     for (unsigned i = 0; i < 3; ++i)
-        CHECK((t[i] = fp_attempt_new(B.peers, "node-alpha", 61 + i, secret, false, op_monotonic_ns())));
+        CHECK((t[i] = fp_attempt_new(B.peers, "node-alpha", test_public('a'), 61 + i, secret, false, op_monotonic_ns())));
     for (unsigned i = 0; i < 3; ++i) {
         fp_proof p;
         uint8_t x[FP_PROOF_SIZE];
@@ -264,7 +267,7 @@ static void restarted(void) {
     service = NULL;
     /* B vanishes without a word: its goodbye finds no reader. */
     end lost = B;
-    up(&B, "node-bravo");
+    up(&B, "node-bravo", bravo);
     pair q = punch(32);
     CHECK(fp_attempt_connection(q.a) && !fp_attempt_connection(q.b));
     open_way(q, &wa, &wb);
@@ -278,6 +281,52 @@ static void restarted(void) {
     served();
     fastp2p_session_release(old);
     down(&lost);
+}
+/* Another device has the name now, although the old one still answers. */
+static void replaced(void) {
+    uint32_t wa, wb;
+    session();
+    pair p = punch(33);
+    open_way(p, &wa, &wb);
+    agree(p);
+    UNTIL(won(p));
+    leave(p);
+    served();
+    fastp2p_session *old = sa, *other;
+    fastp2p_session_release(sb);
+    fastp2p_listener_release(service);
+    service = NULL;
+    end lost = B;
+    bravo = 'c';
+    up(&B, "node-bravo", bravo);
+    fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = "node-bravo", .service = "test.punch",
+                                 .expected_key = test_public('b')};
+    CHECK(connected(&A, "node-bravo"));
+    pair q = punch(34);
+    CHECK(!connected(&A, "node-bravo") && !fp_attempt_connection(q.a));
+    CHECK(!fastp2p_session_connect(&A.client, &o, &other)); /* insists on the old one */
+    fp_hub_known(A.client.hub, "node-other", test_public('c'));
+    CHECK(state(other) == FASTP2P_SESSION_CONNECTING);
+    fp_hub_known(A.client.hub, "node-bravo", test_public('c'));
+    fastp2p_session_info i = {.struct_size = sizeof(i)};
+    CHECK(!fastp2p_session_get_info(other, &i) && i.state == FASTP2P_SESSION_CLOSED && i.close_code == FASTP2P_EKEY);
+    fastp2p_session_release(other);
+    open_way(q, &wa, &wb);
+    agree(q);
+    sb = NULL;
+    session();
+    UNTIL(state(old) == FASTP2P_SESSION_CLOSED);
+    UNTIL(won(q));
+    leave(q);
+    served();
+    /* Nor does it get over the connection with the new one. */
+    CHECK(!fastp2p_session_connect(&A.client, &o, &other));
+    UNTIL(state(other) == FASTP2P_SESSION_CLOSED);
+    CHECK(!fastp2p_session_get_info(other, &i) && i.close_code == FASTP2P_EKEY);
+    fastp2p_session_release(other);
+    fastp2p_session_release(old);
+    down(&lost);
+    bravo = 'b';
 }
 static void given_up(void) {
     op_addr a, b;
@@ -309,7 +358,7 @@ static void given_up(void) {
     UNTIL(!connected(&A, "node-bravo"));
     op_socket fa = udp(&a);
     B.listener[0] = udp(&b);
-    p.b = fp_attempt_new(B.peers, "node-alpha", 43, secret, false, op_monotonic_ns());
+    p.b = fp_attempt_new(B.peers, "node-alpha", test_public('a'), 43, secret, false, op_monotonic_ns());
     CHECK(fp_attempt_dial(p.a, fa, 0, &b, false, op_monotonic_ns()));
     UNTIL(fp_attempt_result(p.a) == -1);
     fp_attempt_free(p.a);
@@ -334,11 +383,11 @@ static void becomes_shared(void) {
 }
 
 int main(void) {
-    static void (*const cases[])(void) = {own_sockets, shared_listener, restarted, given_up, becomes_shared, same_address};
+    static void (*const cases[])(void) = {own_sockets, shared_listener, restarted, given_up, becomes_shared, same_address, replaced};
     proofs();
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
-        up(&A, "node-alpha");
-        up(&B, "node-bravo");
+        up(&A, "node-alpha", 'a');
+        up(&B, "node-bravo", bravo);
         cases[i]();
         CHECK(A.notes || i == 3 || i == 5);
         release();

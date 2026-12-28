@@ -1,6 +1,7 @@
 /* Exercise the fixed listener with a real QUIC Initial generated on loopback.
  * Only the source address passed to dispatch is substituted, to emulate NAT. */
 #include "client.c"
+#include "keys.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <time.h>
@@ -1465,6 +1466,7 @@ static void test_private_proof(void) {
             assert((c[i]->hub = fp_hub_new(client_sdwan_wakeup, c[i])));
             fp_peers_options o = {.hub = c[i]->hub, .self = c[i]->node, .listeners = c[i]->udp_listener};
             assert((c[i]->peers = fp_peers_new(&o)));
+            assert(!fp_peers_set_key(c[i]->peers, test_key('a' + i)));
             tunnel *t = &c[i]->tunnels[0];
             t->state = T_PUNCH;
             t->id = 77;
@@ -1473,7 +1475,7 @@ static void test_private_proof(void) {
             t->server = i;
             t->fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
             t->priv_sidecar_mode = 1;
-            assert((t->attempt = fp_attempt_new(c[i]->peers, names[!i], t->id, secret, !i, mono())));
+            assert((t->attempt = fp_attempt_new(c[i]->peers, names[!i], test_public('a' + !i), t->id, secret, !i, mono())));
             fp_attempt_agree(t->attempt, 0, mono());
         }
         tunnel *a = &c[0]->tunnels[0], *b = &c[1]->tunnels[0];

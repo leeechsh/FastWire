@@ -103,7 +103,7 @@ class Bench:
     def log(self, name):
         return (self.d / f"{name}.log").read_text(errors="replace")
 
-    def start(self, name, *args, apps=(), port=None):
+    def start(self, name, *args, apps=(), port=None, env=None):
         config = {"network": {"Node": name, "ServerHost": self.host, "ServerPort": port or self.gateway.port,
                               "Token": TOKEN, "AutoPortMapping": False,
                               "UDPSTUNServers": [], "TCPSTUNServers": [], "TCPNatProbe": ""}, "apps": list(apps)}
@@ -112,14 +112,18 @@ class Bench:
         with open(self.d / f"{name}.out", "wb") as out, open(self.d / f"{name}.log", "wb") as log:
             self.processes[name] = subprocess.Popen([*self.within.get(name, ()), self.program, self.d / f"{name}.json",
                                                      self.cert, *args],
-                                                    stdin=subprocess.PIPE, stdout=out, stderr=log)
+                                                    stdin=subprocess.PIPE, stdout=out, stderr=log,
+                                                    env={**os.environ, **(env or {})})
+
+    def say(self, name, line=""):
+        self.processes[name].stdin.write(line.encode() + b"\n")
+        self.processes[name].stdin.flush()
 
     def call(self, *names):
         """One session from each of them, at the same time. Returns ms until each was open."""
         before = {n: self.out(n).count("session passed") for n in names}
         for n in names:
-            self.processes[n].stdin.write(b"\n")
-            self.processes[n].stdin.flush()
+            self.say(n)
         self.until("session of " + " and ".join(names),
                    lambda: all(self.out(n).count("session passed") > before[n] for n in names))
         return [int(re.findall(r"open after (\d+)", self.out(n))[-1]) for n in names]
@@ -180,12 +184,12 @@ def without_direct(sub, body):
 def sessions(b):
     alpha, bravo = NAMES
 
-    def fresh():
+    def fresh(env=None):
         b.close()
-        b.gateway.edit = lambda sub, body: body
+        b.gateway.edit, b.gateway.keys = lambda sub, body: body, {}
         b.gateway.signed_in = 0
         for name, peer in ((alpha, bravo), (bravo, alpha)):
-            b.start(name, "call", peer)
+            b.start(name, "call", peer, env=env)
         b.until("sign-in", lambda: b.gateway.signed_in == 2)
 
     fresh()
@@ -248,8 +252,7 @@ def sessions(b):
     print(f"PASS the peer was away for 5 s: {took} ms", flush=True)
 
     def refused(why, what):
-        b.processes[alpha].stdin.write(b"\n")
-        b.processes[alpha].stdin.flush()
+        b.say(alpha)
         b.processes.pop(alpha).wait(20)
         if why not in b.out(alpha):
             raise SystemExit("FAIL wrong answer: " + b.out(alpha))
@@ -272,6 +275,36 @@ def sessions(b):
     b.start(alpha, "call", bravo)
     b.until("sign-in", lambda: b.gateway.signed_in == 2)
     refused("update the peer device", "a peer without rendezvous is told apart")
+
+    # The gateway names another key than the peer has. Whoever expects the right
+    # one does not even try.
+    def key(name):
+        return re.search(r"^key (\w{64})$", b.out(name), re.M)[1]
+
+    fresh()
+    b.gateway.keys[bravo] = key(alpha)
+    refused("another device key", "a wrong key from the gateway")
+    if "connecting directly" not in b.log(alpha):
+        raise SystemExit("FAIL it was refused before the handshake")
+    fresh()
+    b.gateway.keys[bravo] = key(alpha)
+    b.say(alpha, "pin " + key(bravo))
+    refused("another device key", "a wrong key from the gateway, and the right one pinned")
+    if "connecting directly" in b.log(alpha):
+        raise SystemExit("FAIL it tried to connect")
+    fresh()
+    b.gateway.keys[alpha] = key(bravo)
+    refused("expects another device key", "a wrong key of the caller")
+    fresh()
+    b.say(alpha, "pin " + key(bravo))
+    b.call(alpha)
+    b.say(alpha, "pin " + key(alpha))
+    refused("another device key", "a pinned key, and then another on the same connection")
+    fresh({"KEYLESS": "1"})
+    keys = [b.gateway.online[n].report["deviceKey"] for n in NAMES]
+    if keys[0] == keys[1]:
+        raise SystemExit("FAIL both have the same key")
+    print(f"PASS applications that set no key: {b.call(alpha)[0]} ms", flush=True)
 
     # Engines whose sessions differ. Each reads the version of the other as one
     # more or one less than its own.

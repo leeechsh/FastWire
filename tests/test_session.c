@@ -93,6 +93,7 @@ typedef struct {
 } end;
 struct fastp2p_client { end e; };
 fp_session_hub *fp_client_hub(fastp2p_client *c) { return c->e.hub; }
+static uint8_t told[32]; /* the key that the connection is said to have proven */
 static void end_wake(void *user) {
     if (write(((end *)user)->wake[1], "x", 1) < 0) {}
 }
@@ -116,7 +117,7 @@ static void *end_run(void *arg) {
             } else if (opq_ready(e->q)) {
                 if (!e->link && !e->old) {
                     CHECK(!opq_export(e->q, "EXPORTER-FastPeer-session", e->exported, 32));
-                    CHECK(e->link = fp_link_new(e->hub, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, e->server));
+                    CHECK(e->link = fp_link_new(e->hub, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, told, e->server));
                 }
                 e->ready = 1;
                 if (e->link)
@@ -857,6 +858,7 @@ static void keys(void) {
 
     seed_a = SEED_A;
     seed_b = SEED_B;
+    memcpy(told, pub_b, 32);
     up(1000, 0, 1500, false);
     fastp2p_listener *w = serve_keyed();
     char last[8] = "";
@@ -1097,6 +1099,8 @@ static void between(int mode, const uint8_t *expected, unsigned flags, int code,
     struct sockaddr_in at[2], a, b;
     memset(&A, 0, sizeof(A));
     memset(&B, 0, sizeof(B));
+    if (expected) /* these are about what a session checks by itself */
+        memcpy(told, expected, 32);
     mid.mode = mode;
     mid.used = 0;
     mid.stop = 0;

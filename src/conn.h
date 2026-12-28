@@ -12,6 +12,7 @@
 typedef struct fp_conn fp_conn;
 
 #define FP_CONN_HEAD 4 /* in front of every QUIC packet */
+#define FP_CONN_KEY 32
 #define FP_CONN_SECRET 32
 
 /* One working way to the peer, such as a punched socket. */
@@ -28,9 +29,12 @@ typedef struct {
 typedef struct {
     fp_session_hub *hub;
     const char *self, *peer; /* node names as the gateway knows them */
-    /* Both ends got it over a channel that authenticates them. No session
-     * is served before the peer has proved that it knows it too. Never use
-     * one for two connections. */
+    /* The Ed25519 key of this device, and the public one that the peer must
+     * have. The handshake proves both, and no session is served before. */
+    EVP_PKEY *key;
+    const uint8_t *peer_key;
+    /* Both ends have the same. It only names the connection, see fp_conn_id().
+     * Never use one for two connections. */
     const uint8_t *secret;
     bool client;
     fp_carrier first;
@@ -43,6 +47,7 @@ void fp_conn_free(fp_conn *);
 /* Equal on both ends, never 0. Whoever finds a new carrier names the
  * connection it belongs to, and 0 if it has none. */
 uint64_t fp_conn_id(const fp_conn *);
+const uint8_t *fp_conn_peer_key(const fp_conn *);
 
 /* A carrier that just made a round trip to this peer. peer_id is what the
  * peer named. If that is another connection, the peer has restarted or let
@@ -61,7 +66,7 @@ bool fp_conn_more(const fp_conn *);
 void fp_conn_end(fp_conn *, int code, const char *reason, uint64_t now);
 
 typedef struct {
-    bool open;       /* the peer is proven, sessions are served */
+    bool open;       /* the peer is proven, sessions are served. A server may still refuse us */
     bool suspect;    /* no carrier answers: check the gateway connection too */
     bool seek;       /* find a new carrier, keep the old ones */
     bool recovering;

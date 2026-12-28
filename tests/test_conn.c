@@ -4,6 +4,7 @@
 #include <stdint.h>
 static uint64_t idle_time = UINT64_C(30000000000);
 #define IDLE_TIME idle_time
+#include "keys.h"
 #include "../src/conn.c"
 #include "platform.h"
 #include "wire.h"
@@ -181,6 +182,7 @@ typedef struct {
     _Atomic unsigned kind, moves, taken, closed, rejected;
     _Atomic uint64_t moved_at, id, named; /* named: what the peer says its connection is */
     const char *secret;
+    char key, expects; /* names of keys, see keys.h */
     char why[128];
 } end;
 struct fastp2p_client { end e; };
@@ -203,6 +205,7 @@ static fp_carrier carrier_of(end *e, int kind) {
 static void conn_up(end *e, int first) {
     fp_conn_options o = {.hub = e->hub, .self = e->server ? "node-bbbb" : "node-aaaa",
                          .peer = e->server ? "node-aaaa" : "node-bbbb", .secret = (const uint8_t *)e->secret,
+                         .key = test_key(e->key), .peer_key = test_public(e->expects),
                          .client = !e->server, .first = carrier_of(e, first), .rtt = 10000000};
     o.first.mtu = 1203;
     CHECK(!fp_conn_new(&o, op_monotonic_ns()));
@@ -323,11 +326,13 @@ static void *end_run(void *arg) {
     fp_hub_online(e->hub, false);
     return NULL;
 }
-static const char *secret_a = "one secret for both ends 0123456", *secret_b = "one secret for both ends 0123456";
+static char a_expects = 'b', b_expects = 'a';
 static void end_up(end *e, int server, int first) {
     memset(e, 0, sizeof(*e));
     e->server = server;
-    e->secret = server ? secret_b : secret_a;
+    e->secret = "one secret for both ends 0123456";
+    e->key = server ? 'b' : 'a';
+    e->expects = server ? b_expects : a_expects;
     CHECK(!pipe(e->wake));
     fcntl(e->wake[0], F_SETFL, O_NONBLOCK);
     fcntl(e->wake[1], F_SETFL, O_NONBLOCK);
@@ -751,14 +756,15 @@ static void idle(void) {
     CHECK(us() - from > 1400000 && !A.e.code && !B.e.code && strstr(B.e.why, "peer closed"));
     down();
 }
-/* Whoever does not know the secret gets no session, in either role. */
-static void refused(int middle);
+/* Whoever has another key than expected gets no session, in either role. */
+enum { WRONG_SERVER, WRONG_CLIENT, MIDDLE };
+static void refused(int how);
 static void identity(void) {
-    refused(0);
-    refused(1);
-    puts("  no session without the secret: ok");
+    for (int how = WRONG_SERVER; how <= MIDDLE; ++how)
+        refused(how);
+    puts("  no session without the right key: ok");
 }
-/* Someone in the middle ends both handshakes and passes on the proofs. */
+/* Someone in the middle ends both handshakes and passes on what they carry. */
 static opq *mid[2];
 static _Atomic int mid_stop, mid_passed;
 static int mid_send(void *user, uint32_t id, const uint8_t *data, size_t size) {
@@ -788,14 +794,17 @@ static void *mid_run(void *arg) {
     }
     return NULL;
 }
-static void refused(int middle) {
+static void refused(int how) {
+    static const char *names[] = {"another server", "another client", "middle"};
+    bool middle = how == MIDDLE;
     wires_up(0);
-    secret_b = middle ? secret_a : "not the secret that the other has";
+    a_expects = how == WRONG_SERVER ? 'x' : 'b';
+    b_expects = how == WRONG_CLIENT ? 'x' : 'a';
     pthread_t t;
     if (middle) {
         for (int i = 0; i < 2; ++i) {
             opq_path first = {FIRST_ID, 1280, mid_send, (void *)(intptr_t)(i + 1)};
-            CHECK(mid[i] = opq_new_routed(&first, !i, NULL));
+            CHECK(mid[i] = opq_new_routed(&first, !i, test_key('m'), test_public(i ? 'b' : 'a')));
         }
         mid_stop = mid_passed = 0;
     }
@@ -812,11 +821,9 @@ static void refused(int middle) {
     B.e.only = middle ? RELAY : 0;
     B.e.fresh = middle ? RELAY : DIRECT;
     A.e.fresh = DIRECT;
-    /* If one end notices first, its goodbye does not pass the middle. The
-     * other then waits until the connection should have been set up. */
-    WAIT(A.e.ended && B.e.ended, 12000);
-    printf("  %s: \"%s\" and \"%s\"\n", middle ? "middle" : "other secret", A.e.why, B.e.why);
-    CHECK(A.e.code == FASTP2P_EKEY || B.e.code == FASTP2P_EKEY);
+    WAIT(A.e.ended && B.e.ended, 2000); /* the other end learns it at once */
+    printf("  %s: \"%s\" and \"%s\"\n", names[how], A.e.why, B.e.why);
+    CHECK(A.e.code == FASTP2P_EKEY && B.e.code == FASTP2P_EKEY);
     WAIT(state(sa) == FASTP2P_SESSION_CLOSED, 2000); /* told after the end itself */
     CHECK(info(sa).close_code == A.e.code);
     CHECK(fastp2p_listener_next(l, 200, &sb) == FASTP2P_ETIMEDOUT);
@@ -824,11 +831,11 @@ static void refused(int middle) {
     if (middle) {
         mid_stop = 1;
         pthread_join(t, NULL);
-        CHECK(mid_passed >= PROOF_SIZE);
+        CHECK(!mid_passed);
         opq_free(mid[0]);
         opq_free(mid[1]);
     }
-    secret_b = secret_a;
+    a_expects = 'b', b_expects = 'a';
     down();
 }
 /* The direct path is dead, but its heartbeats are copied and sent back. */

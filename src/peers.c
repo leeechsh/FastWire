@@ -42,7 +42,7 @@ struct fp_attempt {
     fp_peers *owner;
     peer *peer;
     fp_proof proof; /* to recognize packets, never sent */
-    uint8_t secret[FP_CONN_SECRET];
+    uint8_t secret[FP_CONN_SECRET], key[FP_CONN_KEY];
     uint64_t began, until; /* until: 0 while its owner holds it */
     uint64_t connection;   /* the one that its ways carry, 0: a new one, not made yet */
     uint64_t claimed; /* what we name to the peer */
@@ -50,6 +50,7 @@ struct fp_attempt {
 };
 struct fp_peers {
     fp_peers_options o;
+    EVP_PKEY *key;
     peer *peers;
     way *ways;
     fp_attempt *attempts;
@@ -180,7 +181,8 @@ static bool set_up(fp_attempt *a, way *w, uint64_t now) {
         fp_conn_end(e->conn, FASTP2P_EUNREACH, "the peer made a new connection", now);
         fp_conn_free(e->conn);
     }
-    fp_conn_options o = {.hub = a->owner->o.hub, .self = a->owner->o.self, .peer = e->name, .secret = a->secret,
+    fp_conn_options o = {.hub = a->owner->o.hub, .self = a->owner->o.self, .peer = e->name,
+                         .key = a->owner->key, .peer_key = a->key, .secret = a->secret,
                          .client = a->proof.initiator, .first = carrier_of(w), .rtt = w->proof.rtt};
     if (!(e->conn = fp_conn_new(&o, now))) {
         a->failed = true;
@@ -242,8 +244,8 @@ static void receive(way *w, const op_addr *from, const uint8_t *data, size_t siz
 }
 
 /* ---- attempts ---- */
-fp_attempt *fp_attempt_new(fp_peers *p, const char *name, uint64_t punch, const uint8_t secret[FP_CONN_SECRET],
-                           bool initiator, uint64_t now) {
+fp_attempt *fp_attempt_new(fp_peers *p, const char *name, const uint8_t key[FP_CONN_KEY], uint64_t punch,
+                           const uint8_t secret[FP_CONN_SECRET], bool initiator, uint64_t now) {
     if (!p || !punch)
         return NULL;
     for (fp_attempt *a = p->attempts; a; a = a->next)
@@ -253,9 +255,12 @@ fp_attempt *fp_attempt_new(fp_peers *p, const char *name, uint64_t punch, const 
     fp_attempt *a = e ? calloc(1, sizeof(*a)) : NULL;
     if (!a)
         return NULL;
+    if (live(e, now) && memcmp(fp_conn_peer_key(e->conn), key, FP_CONN_KEY))
+        fp_conn_end(e->conn, FASTP2P_EUNREACH, "another device has the name of the peer now", now);
     *a = (fp_attempt){.next = p->attempts, .owner = p, .peer = e, .began = now,
                         .claimed = live(e, now) ? fp_conn_id(e->conn) : 0};
     memcpy(a->secret, secret, sizeof(a->secret));
+    memcpy(a->key, key, sizeof(a->key));
     fp_proof_init(&a->proof, secret, punch, initiator);
     ++e->attempts;
     return p->attempts = a;
@@ -357,7 +362,16 @@ void fp_peers_end(fp_peers *p, int code, const char *reason, uint64_t now) {
 }
 void fp_peers_free(fp_peers *p) {
     fp_peers_end(p, FASTP2P_ECLOSED, "engine stopped", op_monotonic_ns());
+    if (p)
+        EVP_PKEY_free(p->key);
     free(p);
+}
+int fp_peers_set_key(fp_peers *p, EVP_PKEY *key) {
+    if (!key || EVP_PKEY_up_ref(key) != 1)
+        return -1;
+    EVP_PKEY_free(p->key);
+    p->key = key;
+    return 0;
 }
 bool fp_peers_connected(const fp_peers *p, const char *name, uint64_t now) {
     return p && live(peer_find(p, name), now);

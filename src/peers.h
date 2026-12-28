@@ -24,6 +24,9 @@ typedef struct {
 } fp_peers_options;
 fp_peers *fp_peers_new(const fp_peers_options *);
 void fp_peers_free(fp_peers *);
+/* The Ed25519 key of this device, which connections made from now on prove.
+ * Before the first attempt. */
+int fp_peers_set_key(fp_peers *, EVP_PKEY *key);
 /* End every connection and tell the peers. No attempt may be in use. */
 void fp_peers_end(fp_peers *, int code, const char *reason, uint64_t now);
 /* Whether there is a connection, also one that is being set up or restored. */
@@ -37,11 +40,14 @@ bool fp_peers_seeks(const fp_peers *, const char *peer, uint64_t now);
 /* All of these peers. cursor starts at 0. */
 bool fp_peers_next_seek(const fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
 
-/* secret is new for each punch, and only the two ends and the gateway know
- * it. The initiator becomes the client of a new connection. NULL: a punch with
- * this id exists, or no memory. */
-fp_attempt *fp_attempt_new(fp_peers *, const char *peer, uint64_t punch, const uint8_t secret[FP_CONN_SECRET],
-                           bool initiator, uint64_t now);
+/* key is the public one of the peer, who has to prove it before any session is
+ * served. If we are connected to a device with another key under this name,
+ * that connection ends. secret is new for each punch: only the two ends and the
+ * gateway know it, and it tells which address belongs to the punch, not who is
+ * there. The initiator becomes the client of a new connection. NULL: a punch
+ * with this id exists, or no memory. */
+fp_attempt *fp_attempt_new(fp_peers *, const char *peer, const uint8_t key[FP_CONN_KEY], uint64_t punch,
+                           const uint8_t secret[FP_CONN_SECRET], bool initiator, uint64_t now);
 /* Our connection to this peer when the punch began, 0: none. Each end names
  * it to the other. If both name the same, the punch adds paths to it. If not,
  * one end has lost its own: what is left of it ends, and the punch makes a new

@@ -4,12 +4,16 @@
  *   test-e2e CONFIG CA_FILE answer      and echo what a session sends
  *   test-e2e CONFIG CA_FILE call PEER   do that too, and for every line on
  *                                       stdin send data through a session.
- *                                       "keep" does so until the next line */
+ *                                       "keep" does so until the next line,
+ *                                       "pin KEY" and "unpin" say what to expect
+ *
+ * It prints its public key. With KEYLESS in the environment it has none. */
 #include "fastp2p_service.h"
 #include "fastp2p_session.h"
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +31,8 @@
 enum { STREAM = 1, DATAGRAM = 2, SIZE = 4 << 20, WAIT = 30000 };
 
 static fastp2p_client *client;
+static bool keyless, pinned;
+static uint8_t expected[32];
 
 static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
     (void)c;
@@ -66,7 +72,7 @@ static void *echo_datagrams(void *arg) {
 static void *answer(void *arg) {
     (void)arg;
     fastp2p_listen_options o = {.struct_size = sizeof(o), .service = SERVICE,
-                                .flags = FASTP2P_LISTEN_REQUIRE_KEY};
+                                .flags = keyless ? 0 : FASTP2P_LISTEN_REQUIRE_KEY};
     fastp2p_listener *listener;
     CHECK(fastp2p_listen(client, &o, &listener));
     for (;;) {
@@ -109,7 +115,8 @@ static void pause_ms(long ms) {
 }
 static fastp2p_session *open_session(const char *peer) {
     fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = peer, .service = SERVICE,
-                                 .flags = FASTP2P_CONNECT_REQUIRE_KEY, .timeout_ms = WAIT};
+                                 .flags = keyless ? 0 : FASTP2P_CONNECT_REQUIRE_KEY, .timeout_ms = WAIT,
+                                 .expected_key = pinned ? expected : NULL};
     fastp2p_session *s;
     long from = now_ms();
     CHECK(fastp2p_session_connect(client, &o, &s));
@@ -126,7 +133,8 @@ static fastp2p_session *open_session(const char *peer) {
         pause_ms(1);
     }
     printf("open after %ld ms\n", now_ms() - from);
-    if (info.key_status != FASTP2P_KEY_PROVEN || strlen(info.pairing_code) != 6) {
+    if (keyless ? info.key_status != 0 :
+        info.key_status != (pinned ? FASTP2P_KEY_PINNED : FASTP2P_KEY_PROVEN) || strlen(info.pairing_code) != 6) {
         puts("FAILED the peer did not prove its key");
         exit(1);
     }
@@ -233,11 +241,19 @@ int main(int argc, char **argv) {
         return 2;
     }
     fclose(f);
-    uint8_t seed[32];
+    uint8_t seed[32], key[32];
+    keyless = getenv("KEYLESS") != NULL;
     CHECK(fastp2p_client_create_json(config, NULL, argv[2], event, NULL, &client));
     CHECK(fastp2p_client_set_embedded(client, FASTP2P_EMBED_ALLOW_FORWARD));
-    CHECK(fastp2p_identity_generate(seed));
-    CHECK(fastp2p_client_set_enrollment_seed(client, seed, sizeof(seed)));
+    if (!keyless) {
+        CHECK(fastp2p_identity_generate(seed));
+        CHECK(fastp2p_identity_public(seed, key));
+        CHECK(fastp2p_client_set_enrollment_seed(client, seed, sizeof(seed)));
+        printf("key ");
+        for (int i = 0; i < 32; ++i)
+            printf("%02x", key[i]);
+        puts("");
+    }
     CHECK(fastp2p_client_start(client));
     pthread_t thread;
     pthread_create(&thread, NULL, run, client);
@@ -246,8 +262,18 @@ int main(int argc, char **argv) {
         pthread_create(&server, NULL, answer, NULL);
     }
     if (argc == 5 && !strcmp(argv[3], "call"))
-        for (char line[8]; fgets(line, sizeof(line), stdin);)
-            strcmp(line, "keep\n") ? call(argv[4]) : keep(argv[4]);
+        for (char line[80]; fgets(line, sizeof(line), stdin);) {
+            if (!strncmp(line, "pin ", 4)) {
+                pinned = true;
+                for (int i = 0; i < 32; ++i)
+                    if (sscanf(line + 4 + 2 * i, "%2hhx", &expected[i]) != 1)
+                        return 2;
+            } else if (!strcmp(line, "unpin\n")) {
+                pinned = false;
+            } else {
+                strcmp(line, "keep\n") ? call(argv[4]) : keep(argv[4]);
+            }
+        }
     pthread_join(thread, NULL);
     return 0;
 }

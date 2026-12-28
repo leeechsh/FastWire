@@ -33,9 +33,15 @@ bool fp_hub_wanted(fp_session_hub *, unsigned *cursor, char peer[32]);
 bool fp_hub_waits(fp_session_hub *, const char *peer);
 void fp_hub_fail(fp_session_hub *, const char *peer, int code, const char *reason);
 
-/* q must be ready and its peer authenticated. Free the link before q.
- * self and peer are node names as the gateway knows them. */
-fp_session_link *fp_link_new(fp_session_hub *, opq *q, const char *self, const char *peer, bool server);
+/* The gateway says that this peer has this key. Sessions that wait for it but
+ * expect another one end. */
+void fp_hub_known(fp_session_hub *, const char *peer, const uint8_t key[32]);
+
+/* q must be ready, and its handshake must have proved that the peer has key.
+ * Free the link before q. self and peer are node names as the gateway knows
+ * them. */
+fp_session_link *fp_link_new(fp_session_hub *, opq *q, const char *self, const char *peer, const uint8_t key[32],
+                             bool server);
 void fp_link_free(fp_session_link *, int code, const char *reason);
 /* Before freeing a link that failed: sessions whose request the peer has not
  * answered wait for the next link instead of ending. */

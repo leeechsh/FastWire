@@ -200,6 +200,7 @@ struct fp_session_link {
     opq *q;
     bool server;
     char peer[32], self[32];
+    uint8_t peer_key[32]; /* proven by the handshake */
     bool bound;
     uint8_t binding[32]; /* exported from this connection's TLS secrets */
     uint64_t created, cooling[256];
@@ -1250,7 +1251,22 @@ void fp_hub_wake(fp_session_hub *h) {
     wake(h);
     unlock(&h->lock);
 }
+static bool other_key(session *s, const uint8_t key[32]) {
+    if (!s->pinned || !memcmp(key, s->expected_key, 32))
+        return false;
+    key_failed(s, "the peer has another device key");
+    return true;
+}
+void fp_hub_known(fp_session_hub *h, const char *peer, const uint8_t key[32]) {
+    lock(&h->lock);
+    for (session *s = h->sessions; s; s = s->next)
+        if (s->state == FASTP2P_SESSION_CONNECTING && !s->link && !s->incoming && !strcmp(s->peer, peer))
+            (void)other_key(s, key);
+    unlock(&h->lock);
+}
 static void begin(session *s, fp_session_link *l, uint64_t now) {
+    if (other_key(s, l->peer_key))
+        return;
     if (link_count(l) >= LINK_SESSIONS) {
         mark_closed(s, FASTP2P_ELIMIT, "too many sessions with this peer");
         return;
@@ -1387,13 +1403,15 @@ static void link_stats(fp_session_link *l, fastp2p_path_kind path, uint32_t rout
             if (x->link == l)
                 raise_event(x, FASTP2P_ON_PATH);
 }
-fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *self, const char *peer, bool server) {
+fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *self, const char *peer, const uint8_t key[32],
+                             bool server) {
     fp_session_link *l = calloc(1, sizeof(*l));
     if (!l)
         return NULL;
     l->hub = h;
     l->q = q;
     l->server = server;
+    memcpy(l->peer_key, key, sizeof(l->peer_key));
     l->created = mono();
     snprintf(l->peer, sizeof(l->peer), "%s", peer);
     snprintf(l->self, sizeof(l->self), "%s", self);

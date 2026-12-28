@@ -3,6 +3,7 @@
 #define FASTP2P_QUIC_H
 #include <stddef.h>
 #include <stdint.h>
+#include <openssl/evp.h>
 
 typedef struct opq opq;
 
@@ -28,8 +29,6 @@ int opq_step(opq *q);
 int opq_flush_tx(opq *q);
 int opq_write(opq *q, const void *data, size_t length);
 size_t opq_read(opq *q, void *data, size_t capacity);
-/* All of it at once, or nothing yet. */
-int opq_read_whole(opq *q, void *data, size_t size);
 size_t opq_max_datagram(const opq *q);
 int opq_write_datagram(opq *q, const void *data, size_t length);
 size_t opq_read_datagram(opq *q, void *data, size_t capacity);
@@ -108,8 +107,14 @@ typedef struct {
     int (*send)(void *user, uint32_t id, const uint8_t *packet, size_t length);
     void *user;
 } opq_path;
-/* Both ends name the handshake path with the same id. */
-opq *opq_new_routed(const opq_path *first, int server, const char *tls_host);
+/* Both ends name the handshake path with the same id. key is the Ed25519 key of
+ * this device, peer_key the public one of the peer: the handshake succeeds only
+ * between the two. A client is ready one way before the server has checked it. */
+opq *opq_new_routed(const opq_path *first, int server, EVP_PKEY *key, const uint8_t peer_key[32]);
+/* Why a connection failed: we got another key than peer_key, or the peer did
+ * not accept ours. 0 for all other reasons. */
+enum { OPQ_PEER_REFUSED = 1, OPQ_REFUSED_BY_PEER = 2 };
+int opq_refused(const opq *q);
 /* 1 if the packet is new and from the peer, 0 if ignored, -1 if the connection
  * ended. That 1 does not prove that our own packets arrive. A server learns a
  * path from the first such packet, and later answers through it. An id stays

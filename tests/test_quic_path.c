@@ -2,6 +2,7 @@
  * sockets, so that a test decides about each packet. These cases guard the
  * changes that scripts/build-deps.py makes to ngtcp2. */
 #include "quic.h"
+#include "keys.h"
 #include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +72,7 @@ static void begin(uint64_t fast_us, uint64_t slow_us) {
         opq_path first = path(i, 0, 1);
         for (int k = 0; k < 2; ++k)
             CHECK(ways[i][k].queue = malloc(SLOTS * sizeof(packet)));
-        CHECK(ends[i] = opq_new_routed(&first, i, NULL));
+        CHECK(ends[i] = opq_new_routed(&first, i, test_key(i ? 's' : 'c'), test_public(i ? 'c' : 's')));
     }
     run(5000000, both_ready);
     CHECK(both_ready());

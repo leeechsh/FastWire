@@ -16,8 +16,6 @@ enum { DATA = 0x20, PING = 0x21, PONG = 0x22, BYE = 0x25, VERSION = 1 };
 #define SIGNAL_VALUE 8
 #define SIGNAL_MAC 16
 #define SIGNAL_SIZE (FP_CONN_HEAD + SIGNAL_VALUE + SIGNAL_MAC)
-#define PROOF_VERSION 1
-#define PROOF_SIZE 33
 #define PACKET_MAX 1500
 #define SECOND UINT64_C(1000000000)
 #define SETUP_TIME (10 * SECOND)
@@ -36,12 +34,12 @@ typedef struct {
 struct fp_conn {
     opq *q;
     fp_session_hub *hub;
-    fp_session_link *link; /* once the peer is proven */
+    fp_session_link *link; /* once the handshake proved the peer */
     fp_pathset paths;
     slot slots[FP_PATHSET_MAX];
     bool client, ready, ended;
     char self[32], peer[32];
-    uint8_t secret[FP_CONN_SECRET], tx_key[32], rx_key[32];
+    uint8_t peer_key[32], tx_key[32], rx_key[32];
     uint64_t id, setup_by, idle_since;
     uint32_t first, last_id; /* highest path id in use */
     uint32_t moving;         /* path id whose outcome is open */
@@ -137,7 +135,6 @@ static void finish(fp_conn *c, int code, const char *reason, bool tell) {
     for (unsigned i = 0; i < FP_PATHSET_MAX; ++i)
         if (c->slots[i].handle)
             release(c, &c->slots[i]);
-    OPENSSL_cleanse(c->secret, sizeof(c->secret));
     OPENSSL_cleanse(c->tx_key, sizeof(c->tx_key));
     OPENSSL_cleanse(c->rx_key, sizeof(c->rx_key));
 }
@@ -155,45 +152,24 @@ void fp_conn_free(fp_conn *c) {
 }
 
 /* Another attempt would end the same way, so waiting sessions end too. */
-static int unproven(fp_conn *c, const char *reason, bool tell) {
+static int unproven(fp_conn *c) {
+    const char *reason = opq_refused(c->q) == OPQ_PEER_REFUSED ? "the peer has another device key"
+                                                              : "the peer expects another device key from us";
     fp_hub_fail(c->hub, c->peer, FASTP2P_EKEY, reason);
-    finish(c, FASTP2P_EKEY, reason, tell);
+    finish(c, FASTP2P_EKEY, reason, false);
     return -1;
 }
 
-/* ---- identity ---- */
-/* The TLS certificates prove nothing. This ties the shared secret to this one
- * handshake, so that nobody can sit between two connections. */
-static bool proof(const fp_conn *c, bool from_client, uint8_t out[PROOF_SIZE]) {
-    static const char label[] = "FastWire identity";
-    uint8_t in[sizeof(label) + 1 + 32 + 64] = {0};
-    memcpy(in, label, sizeof(label));
-    uint8_t *p = in + sizeof(label);
-    *p++ = from_client;
-    if (opq_export(c->q, "EXPORTER-FastWire-identity", p, 32))
-        return false;
-    memcpy(p + 32, c->client ? c->self : c->peer, 32);
-    memcpy(p + 64, c->client ? c->peer : c->self, 32);
-    out[0] = PROOF_VERSION;
-    return mac(c->secret, in, sizeof(in), out + 1);
-}
+/* The handshake is over, so the peer has proved its key. */
 static bool start(fp_conn *c) {
-    uint8_t keys[64], own[PROOF_SIZE];
-    if (opq_export(c->q, "EXPORTER-FastWire-heartbeat", keys, sizeof(keys)) || !proof(c, c->client, own) ||
-        opq_write(c->q, own, sizeof(own)))
+    uint8_t keys[64];
+    if (opq_export(c->q, "EXPORTER-FastWire-heartbeat", keys, sizeof(keys)))
         return false;
     memcpy(c->tx_key, keys + (c->client ? 0 : 32), 32);
     memcpy(c->rx_key, keys + (c->client ? 32 : 0), 32);
     OPENSSL_cleanse(keys, sizeof(keys));
     c->ready = true;
     return true;
-}
-/* 1 proven, 0 not here yet, -1 refused */
-static int check(fp_conn *c) {
-    uint8_t theirs[PROOF_SIZE], expected[PROOF_SIZE];
-    if (!opq_read_whole(c->q, theirs, sizeof(theirs)))
-        return 0;
-    return proof(c, !c->client, expected) && !CRYPTO_memcmp(theirs, expected, sizeof(expected)) ? 1 : -1;
 }
 
 /* ---- carriers ---- */
@@ -210,7 +186,7 @@ static uint32_t take(fp_conn *c, const fp_carrier *k, uint64_t rtt, uint64_t now
     return 0;
 }
 fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
-    if (!o || !o->hub || !o->secret || !o->self || !o->peer || strlen(o->self) >= 32 || strlen(o->peer) >= 32 ||
+    if (!o || !o->hub || !o->key || !o->peer_key || !o->secret || !o->self || !o->peer || strlen(o->self) >= 32 || strlen(o->peer) >= 32 ||
         !usable(&o->first))
         return NULL;
     static const char label[] = "FastWire connection id";
@@ -227,7 +203,7 @@ fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
     c->client = o->client;
     strcpy(c->self, o->self);
     strcpy(c->peer, o->peer);
-    memcpy(c->secret, o->secret, sizeof(c->secret));
+    memcpy(c->peer_key, o->peer_key, sizeof(c->peer_key));
     c->setup_by = now + SETUP_TIME;
     c->idle_since = now;
     c->last_id = FIRST_ID;
@@ -235,14 +211,14 @@ fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
     c->first = c->route = take(c, &o->first, o->rtt, now);
     c->kind = o->first.kind;
     opq_path first = path_of(find(c, c->first), c->last_id);
-    if (!(c->q = opq_new_routed(&first, !c->client, NULL))) {
-        OPENSSL_cleanse(c->secret, sizeof(c->secret));
+    if (!(c->q = opq_new_routed(&first, !c->client, o->key, c->peer_key))) {
         free(c);
         return NULL;
     }
     return c;
 }
 uint64_t fp_conn_id(const fp_conn *c) { return c->id; }
+const uint8_t *fp_conn_peer_key(const fp_conn *c) { return c->peer_key; }
 uint32_t fp_conn_first(const fp_conn *c) { return c->first; }
 
 uint32_t fp_conn_carrier_up(fp_conn *c, const fp_carrier *k, uint64_t peer_id, uint64_t rtt, uint64_t now) {
@@ -292,8 +268,6 @@ static void got_signal(fp_conn *c, slot *s, const uint8_t *p, uint64_t now) {
         send_signal(c, s, PONG, value);
     else if (p[0] == PONG)
         (void)fp_pathset_answer(&c->paths, s->handle, value, now);
-    else if (!c->link && value == (uint32_t)FASTP2P_EKEY)
-        (void)unproven(c, "this device could not prove to the peer who it is", false);
     else
         finish(c, 0, "the peer closed the connection", false);
 }
@@ -348,19 +322,12 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
     if (c->ended)
         return -1;
     if (opq_step(c->q))
-        return ended(c, FASTP2P_EUNREACH, opq_error(c->q));
-    if (!c->ready && opq_ready(c->q) && !start(c))
-        return ended(c, FASTP2P_EIO, "could not prove this device");
-    if (!c->link) {
-        int known = c->ready ? check(c) : 0;
-        if (known < 0)
-            return unproven(c, "the peer could not prove who it is", true);
-        if (known && !(c->link = fp_link_new(c->hub, c->q, c->self, c->peer, !c->client)))
+        return opq_refused(c->q) ? unproven(c) : ended(c, FASTP2P_EUNREACH, opq_error(c->q));
+    if (!c->ready && opq_ready(c->q)) {
+        if (!start(c) || !(c->link = fp_link_new(c->hub, c->q, c->self, c->peer, c->peer_key, !c->client)))
             return ended(c, FASTP2P_ENOMEM, "out of memory");
-        if (known)
-            OPENSSL_cleanse(c->secret, sizeof(c->secret));
-        else if (now >= c->setup_by)
-            return ended(c, FASTP2P_EUNREACH, "the connection was not set up in time");
+    } else if (!c->link && now >= c->setup_by) {
+        return ended(c, FASTP2P_EUNREACH, "the connection was not set up in time");
     }
     if (c->link) {
         bool busy = fp_link_busy(c->link);

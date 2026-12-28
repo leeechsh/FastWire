@@ -7,6 +7,7 @@
 #include "wire.h"
 #include "quic.h"
 #include "session.h"
+#include "session_key.h"
 #include "peers.h"
 #include "port_mapping.h"
 #include "socks.h"
@@ -1067,6 +1068,7 @@ struct fastp2p_client {
     uint8_t relay_mask;
     bool refresh_ticket;
     EVP_PKEY *enroll_key, *host_enroll_key;
+    EVP_PKEY *device_key; /* what sessions prove to the peer, see device_key() */
     uint8_t enroll_proof[FP_CLAIM_SIZE];
     unsigned enroll_sent;
     uint64_t enroll_next, relay_provider, site_revision, site_expiry;
@@ -11621,7 +11623,7 @@ static uint16_t ipv6_udp_listener_port(const fastp2p_client *c, const tunnel *t)
 
 /* Sessions meet through the gateway, see docs/rendezvous.zh-CN.md. */
 enum { MAIN_MEET = 8, MEET_ASK = 0, MEET_START = 1, MEET_OFFER = 2, MEET_END = 3 };
-#define LINK_VERSION 1
+#define LINK_VERSION 2 /* 2: the handshake proves the device keys */
 #define MEET_WAIT (20 * NS) /* the gateway answers sooner, also if it waits for the peer */
 #define MEET_OFFER_WAIT (7 * NS) /* both measure from the start, for 5 s and a last sample at most */
 #define MEET_PARKED (UINT64_MAX / 2)
@@ -19131,19 +19133,36 @@ static bool signs_login(const fastp2p_client *c) {
     return !c->validate_only && c->host_enroll_key && !c->relay_revision;
 }
 
-static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
+/* The key that the application gave us, or else the one in a file, which is made
+ * at the first use. Only when a gateway has shown its certificate. */
+static EVP_PKEY *stored_key(fastp2p_client *c) {
+    if (c->host_enroll_key)
+        return EVP_PKEY_up_ref(c->host_enroll_key) ? c->host_enroll_key : NULL;
     const char *path = getenv("FASTPEER_RELAY_IDENTITY");
     char local[sizeof(c->config_path) + 16];
     if (!path || !*path) {
         snprintf(local, sizeof(local), "%s.relay-id", c->config_path);
         path = local;
     }
-    if (!c->enroll_key) {
-        if (!c->host_enroll_key)
-            c->enroll_key = fp_enroll_open(path);
-        else if (EVP_PKEY_up_ref(c->host_enroll_key))
-            c->enroll_key = c->host_enroll_key;
+    return fp_enroll_open(path);
+}
+/* What this device proves to its peers. Without a stored key it makes one that
+ * lasts as long as the client: the gateway tells it to the peers just the same. */
+static EVP_PKEY *device_key(fastp2p_client *c) {
+    if (!c->device_key && (c->host_enroll_key || enrollment_enabled(c)))
+        c->device_key = stored_key(c);
+    if (!c->device_key) {
+        uint8_t seed[32];
+        if (!fastp2p_identity_generate(seed))
+            c->device_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, sizeof(seed));
+        OPENSSL_cleanse(seed, sizeof(seed));
     }
+    return c->device_key;
+}
+
+static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
+    if (!c->enroll_key)
+        c->enroll_key = stored_key(c);
     if (!fp_enroll_claim(c->enroll_key, challenge, c->node_id, c->enroll_proof)) {
         c->enroll_error = true;
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "relay device identity unavailable");
@@ -19748,7 +19767,8 @@ static void learn_peer(fastp2p_client *c, json_object *j) {
 }
 /* Sessions punch only in a rendezvous. The gateway tells both ends of it at the
  * same moment, so they measure at the same time, and it decides who leads. */
-static void session_punch(fastp2p_client *c, const char *peer, uint64_t id, const uint8_t *secret, bool primary) {
+static void session_punch(fastp2p_client *c, const char *peer, const uint8_t *key, uint64_t id, const uint8_t *secret,
+                          bool primary) {
     int ti;
     app *a = primary ? session_rule(c, peer) : NULL;
     int lan = LAN_NONE;
@@ -19770,7 +19790,7 @@ static void session_punch(fastp2p_client *c, const char *peer, uint64_t id, cons
     if (ti < 0)
         return;
     tunnel *t = &c->tunnels[ti];
-    if (!(t->attempt = fp_attempt_new(c->peers, peer, id, secret, primary, mono()))) {
+    if (!(t->attempt = fp_attempt_new(c->peers, peer, key, id, secret, primary, mono()))) {
         close_tunnel(c, ti, "out of memory");
         return;
     }
@@ -19794,10 +19814,11 @@ static void meet_start(fastp2p_client *c, json_object *j) {
     uint64_t id = op_integer(j, "id");
     json_object *about = op_get(j, "about");
     bool primary = json_object_get_boolean(op_get(j, "primary"));
-    uint8_t secret[FP_SESSION_SECRET];
+    uint8_t secret[FP_SESSION_SECRET], key[FP_SESSION_SECRET];
     if (!id || !valid_node(peer) || !strcmp(peer, c->node) || tunnel_by_id(c, id) >= 0 ||
-        secret_from_hex(op_string(j, "secret"), secret))
+        secret_from_hex(op_string(j, "secret"), secret) || secret_from_hex(op_string(j, "key"), key))
         return;
+    fp_hub_known(c->hub, peer, key);
     if (id > c->rendezvous_seen)
         c->rendezvous_seen = id;
     /* It replaces what we have. One end has lost it, or has given up. */
@@ -19808,7 +19829,7 @@ static void meet_start(fastp2p_client *c, json_object *j) {
         (void)session_rule(c, peer); /* to keep what follows */
     if (json_object_is_type(about, json_type_object) && !strcmp(op_string(about, "peerNode"), peer))
         learn_peer(c, about);
-    session_punch(c, peer, id, secret, primary);
+    session_punch(c, peer, key, id, secret, primary);
     int ti = tunnel_by_id(c, id);
     if (ti >= 0 && !primary && op_get(about, "hasIPv6") && !op_integer(about, "hasIPv6"))
         c->tunnels[ti].peer_no_v6 = 1;
@@ -20097,7 +20118,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 fastp2p_env_enabled("FASTP2P_UDP_RECOVERY", 1) &&
                 fastp2p_env_enabled("FASTP2P_UDP_PREWARM", 1))
                 udp_pool_probe_start(c, mono());
-            c->rendezvous = op_integer(j, "rendezvous") == 1;
+            c->rendezvous = op_integer(j, "rendezvous") == 1 && c->device_key;
             meet_reset(c);
             c->gateway_tcp_probe_v2 = op_integer(j, "tcpProbeV2") == 1;
             c->gateway_tcp_probe_v3 = op_integer(j, "tcpProbeV3") == 1;
@@ -29597,6 +29618,13 @@ static void report_client(fastp2p_client *c) {
     op_ju(j, "sdwanTopology", sdwan_supported);
 #endif
     op_ju(j, "restart", c->restart_handler != NULL);
+    /* The gateway tells it to those who connect to us. */
+    uint8_t key[FP_SESSION_SECRET];
+    if (!fp_peers_set_key(c->peers, device_key(c)) && fp_key_public(c->device_key, key)) {
+        char hex[FP_SESSION_SECRET * 2 + 1];
+        secret_to_hex(key, hex);
+        op_js(j, "deviceKey", hex);
+    }
     op_ju(j, "udpNatType", (uint64_t)c->nat[OP_FAM_V4].type);
     op_ju(j, "tcpNatType", c->tcp_nat.family[OP_FAM_V4].type);
     op_ju(j, "tcpNatSamples", c->tcp_nat.family[OP_FAM_V4].samples);
@@ -36245,6 +36273,7 @@ void fastp2p_client_destroy(fastp2p_client *c) {
     fp_peers_free(c->peers);
     fp_hub_free(c->hub);
     EVP_PKEY_free(c->host_enroll_key);
+    EVP_PKEY_free(c->device_key);
 #ifndef _WIN32
     if (c->mobile.wake_ready) {
         close(c->mobile.wake[0]);
@@ -36270,6 +36299,8 @@ int fastp2p_client_set_enrollment_seed(fastp2p_client *c, const uint8_t *seed, s
     }
     EVP_PKEY_free(c->host_enroll_key);
     c->host_enroll_key = key;
+    EVP_PKEY_free(c->device_key);
+    c->device_key = NULL;
     return FASTP2P_OK;
 }
 int fastp2p_client_set_embedded(fastp2p_client *c, unsigned flags) {

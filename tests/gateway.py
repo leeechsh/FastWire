@@ -133,6 +133,8 @@ class Gateway:
     differs from this computer. None drops it. sub is 1 for what the end that
     leads says, and 2 for the answer. knows_meetings: False for an old gateway.
 
+    keys: device keys to tell instead of what a client announced, by its name.
+
     A rendezvous is described in docs/rendezvous.zh-CN.md. meetings counts them."""
 
     HOLD, LIFETIME, RECENT = 15, 30, 60
@@ -142,7 +144,7 @@ class Gateway:
         self.knows_meetings, self.meetings, self.asked = True, 0, 0
         self.last, self.live, self.held, self.left = time.time_ns(), {}, {}, {}
         self.lock = threading.RLock()  # of what is about a rendezvous
-        self.edit = lambda sub, body: body
+        self.edit, self.keys = lambda sub, body: body, {}
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
         self.listener = socket.create_server((host, port))
@@ -259,7 +261,7 @@ class Gateway:
                 else:
                     self.tell(client, 3, {"peer": name, "reason": "offline"})
                 return
-            if not peer.meets:
+            if not peer.meets or not peer.report.get("deviceKey"):
                 self.tell(client, 3, {"peer": name, "reason": "version"})
                 return
             for number, (ends, asked, until) in list(self.live.items()):
@@ -274,6 +276,7 @@ class Gateway:
             secret = secrets.token_hex(32)
             for to, other in ((peer, client), (client, peer)):
                 self.tell(to, 1, {"id": self.last, "peer": other.name, "primary": to is client,
+                                  "key": self.keys.get(other.name, other.report.get("deviceKey")),
                                   "secret": secret, "about": self.about(other)})
 
     def offer(self, client, body):

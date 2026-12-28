@@ -1,5 +1,6 @@
 /* FastP2P 引擎会话接口 v1，原型。只支持直连的 QUIC 线路。
- * 没有设置设备密钥时，对端身份只由网关担保，key_status 为 UNAVAILABLE。
+ * 连接在握手时核对对端的设备公钥。公钥由网关告知，因此应用没有固定公钥时，仍要相信网关。
+ * 没有设置设备密钥时，引擎临时生成一个，key_status 为 UNAVAILABLE。
  *
  * 与 fastp2p.h 并存，只新增符号，不改变 FASTP2P_ABI_VERSION 1 的任何现有函数。
  *
@@ -133,7 +134,7 @@ typedef struct {
     size_t struct_size;
     const char *peer_node;
     const char *service;
-    const uint8_t *expected_key; /* 32 字节，或 NULL 表示首次连接 */
+    const uint8_t *expected_key; /* 32 字节，或 NULL 表示首次连接。与网关告知的不同时，立即以 EKEY 失败 */
     unsigned flags;
     unsigned timeout_ms;         /* 0 = 20000。只限建立链路，等待对方 accept 另有 60 秒 */
     unsigned recover_ms;         /* 线路断开后最多等待多久，两端相同。0 = 15000，最大 45000，

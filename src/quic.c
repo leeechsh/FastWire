@@ -117,7 +117,7 @@ struct opq {
     /* Routed mode: every path is a pair of made-up addresses, and packets
      * leave through its callback. No socket belongs to the connection. */
     struct opq_route { opq_path path; uint64_t used; } routes[OPQ_ROUTES];
-    int routed, path_result;
+    int routed, path_result, refused;
     uint32_t route_current, route_last, path_result_id;
     uint64_t route_clock; /* orders the uses of the routes */
     char error[160];
@@ -458,6 +458,24 @@ static int accept_any_certificate(int preverify_ok, X509_STORE_CTX *ctx) {
     (void)ctx;
     return 1;
 }
+/* Link connections use no certificates. Each end shows the raw public key of
+ * its device (RFC 7250), and the handshake fails unless it is the one that the
+ * other end expects. Resumption is off: each handshake proves both keys. */
+static int raw_keys(SSL_CTX *context, EVP_PKEY *key) {
+    static const unsigned char raw[] = {TLSEXT_cert_type_rpk};
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
+    return SSL_CTX_set1_client_cert_type(context, raw, sizeof(raw)) == 1 &&
+           SSL_CTX_set1_server_cert_type(context, raw, sizeof(raw)) == 1 &&
+           SSL_CTX_set_num_tickets(context, 0) == 1 && SSL_CTX_dane_enable(context) > 0 &&
+           SSL_CTX_use_PrivateKey(context, key) == 1 ? 0 : -1;
+}
+static int expect_key(SSL *tls, const uint8_t peer[32]) {
+    EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, peer, 32);
+    int ok = key && SSL_dane_enable(tls, NULL) > 0 && SSL_add_expected_rpk(tls, key) == 1;
+    EVP_PKEY_free(key);
+    return ok ? 0 : -1;
+}
 static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                        const unsigned char *in, unsigned int inlen, void *argument) {
     (void)ssl;
@@ -655,7 +673,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
 }
 static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                    int server, int shared, const uint8_t *direct_id, const char *tls_host,
-                   const opq_path *first) {
+                   const opq_path *first, EVP_PKEY *key, const uint8_t *peer_key) {
     if ((size_t)peer_len > sizeof(struct sockaddr_storage))
         return NULL;
     opq *q = calloc(1, sizeof(*q));
@@ -687,20 +705,25 @@ static opq *create(op_socket fd, const struct sockaddr *peer, op_socklen peer_le
         q->local_len = q->peer_len = sizeof(struct sockaddr_in6);
     } else if (op_getsockname(fd, (struct sockaddr *)&q->local, &q->local_len))
         goto error;
-    fp_identity *id = get_identity();
-    if (!id)
+    fp_identity *id = key ? NULL : get_identity();
+    if (!key && !id)
         goto error;
     q->tls_context = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     if (!q->tls_context || !SSL_CTX_set_min_proto_version(q->tls_context, TLS1_3_VERSION))
         goto error;
-    SSL_CTX_set_verify(q->tls_context, SSL_VERIFY_PEER, accept_any_certificate);
-    if (SSL_CTX_use_certificate(q->tls_context, id->cert) != 1 ||
-        SSL_CTX_use_PrivateKey(q->tls_context, id->key) != 1)
-        goto error;
+    if (key) {
+        if (raw_keys(q->tls_context, key))
+            goto error;
+    } else {
+        SSL_CTX_set_verify(q->tls_context, SSL_VERIFY_PEER, accept_any_certificate);
+        if (SSL_CTX_use_certificate(q->tls_context, id->cert) != 1 ||
+            SSL_CTX_use_PrivateKey(q->tls_context, id->key) != 1)
+            goto error;
+    }
     if (server)
         SSL_CTX_set_alpn_select_cb(q->tls_context, select_alpn, NULL);
     q->tls = SSL_new(q->tls_context);
-    if (!q->tls || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
+    if (!q->tls || (key && expect_key(q->tls, peer_key)) || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
         goto error;
     SSL_set_app_data(q->tls, &q->ref);
     if (server) {
@@ -724,24 +747,50 @@ error:
 }
 opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int server,
              const char *tls_host) {
-    return create(fd, peer, peer_len, server, 0, NULL, tls_host, NULL);
+    return create(fd, peer, peer_len, server, 0, NULL, tls_host, NULL, NULL, NULL);
 }
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host) {
-    return create(fd, peer, peer_len, 0, 0, id, tls_host, NULL);
+    return create(fd, peer, peer_len, 0, 0, id, tls_host, NULL, NULL, NULL);
 }
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len) {
-    return create(fd, peer, peer_len, 1, 1, NULL, NULL, NULL);
+    return create(fd, peer, peer_len, 1, 1, NULL, NULL, NULL, NULL, NULL);
 }
 static int path_usable(const opq_path *path) {
     return path && path->id && path->send && path->mtu >= OPQ_MTU_FALLBACK;
 }
-opq *opq_new_routed(const opq_path *first, int server, const char *tls_host) {
+opq *opq_new_routed(const opq_path *first, int server, EVP_PKEY *key, const uint8_t peer_key[32]) {
     struct sockaddr_in6 none = {.sin6_family = AF_INET6};
-    return path_usable(first) ? create(OP_INVALID_SOCKET, (struct sockaddr *)&none, sizeof(none),
-                                       server, 1, NULL, tls_host, first)
-                              : NULL;
+    return key && peer_key && path_usable(first)
+               ? create(OP_INVALID_SOCKET, (struct sockaddr *)&none, sizeof(none), server, 1, NULL, NULL, first, key, peer_key)
+               : NULL;
 }
+/* The connection ends here. Without a word the other end would wait, or even
+ * take the connection for open: a client is done before the server checked it. */
+static void routed_failed(opq *q, int rv, uint32_t id) {
+    const ngtcp2_ccerr *said = ngtcp2_conn_get_ccerr(q->conn);
+    int alert = rv == NGTCP2_ERR_CRYPTO ? ngtcp2_conn_get_tls_alert(q->conn)
+              : rv == NGTCP2_ERR_DRAINING && said->type == NGTCP2_CCERR_TYPE_TRANSPORT &&
+                (said->error_code & ~UINT64_C(0xff)) == NGTCP2_CRYPTO_ERROR ? (int)(said->error_code & 0xff)
+              : 0;
+    if ((alert >= SSL_AD_BAD_CERTIFICATE && alert <= SSL_AD_CERTIFICATE_UNKNOWN) || alert == SSL_AD_UNKNOWN_CA ||
+        alert == SSL_AD_CERTIFICATE_REQUIRED)
+        q->refused = rv == NGTCP2_ERR_CRYPTO ? OPQ_PEER_REFUSED : OPQ_REFUSED_BY_PEER;
+    const struct opq_route *route = route_by_id(q, id);
+    if (rv != NGTCP2_ERR_CRYPTO || !route || !route->path.user)
+        return;
+    uint8_t packet[OPQ_MTU_FALLBACK];
+    struct sockaddr_in6 ends[2];
+    ngtcp2_path path = route_path(id, ends);
+    ngtcp2_pkt_info pi = {0};
+    ngtcp2_ccerr error;
+    ngtcp2_ccerr_default(&error);
+    ngtcp2_ccerr_set_tls_alert(&error, (uint8_t)alert, NULL, 0);
+    ngtcp2_ssize n = ngtcp2_conn_write_connection_close(q->conn, &path, &pi, packet, sizeof(packet), &error, now_ns());
+    for (int i = 0; n > 0 && i < 3; ++i) /* nobody repeats it later */
+        (void)route->path.send(route->path.user, id, packet, (size_t)n);
+}
+int opq_refused(const opq *q) { return q->refused; }
 void opq_path_remove(opq *q, const void *user) {
     for (unsigned i = 0; q && user && i < OPQ_ROUTES; ++i) {
         struct opq_route *r = &q->routes[i];
@@ -810,8 +859,12 @@ int opq_path_receive(opq *q, const opq_path *from, const uint8_t *packet, size_t
     int fresh = opq_rx_auth_ok && opq_nonce_record(q, opq_rx_nonce, opq_rx_nonce_len);
     opq_rx_auth_ok = 0;
     opq_rx_nonce_len = 0;
+    if (rv && is_fatal_quic_read_err(rv)) {
+        routed_failed(q, rv, from->id);
+        return fail(q, "QUIC packet", rv);
+    }
     if (rv)
-        return is_fatal_quic_read_err(rv) ? fail(q, "QUIC packet", rv) : 0;
+        return 0;
     /* A server learns an id only from a packet that the peer really sent. */
     if (fresh && q->ready && !(packet[0] & 0x80u)) {
         q->last_rx_ns = now_ns();
@@ -1793,9 +1846,6 @@ size_t opq_read(opq *q, void *data, size_t cap) {
         }
     }
     return n;
-}
-int opq_read_whole(opq *q, void *data, size_t size) {
-    return q && q->rxlen >= size && opq_read(q, data, size) == size;
 }
 size_t opq_pending(const opq *q) {
     return q ? q->pending : 0;
