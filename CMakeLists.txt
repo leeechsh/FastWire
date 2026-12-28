@@ -253,6 +253,9 @@ if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND NOT ANDROID)
   endif()
 endif()
 if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND UNIX AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+  # Only built here: tests/realnet.py runs it by hand, on real devices.
+  add_executable(test-realnet tests/realnet.c)
+  target_link_libraries(test-realnet PRIVATE fastp2p Threads::Threads)
   # Two engines with real sockets and a small local gateway.
   add_executable(test-e2e tests/test_e2e.c)
   target_link_libraries(test-e2e PRIVATE fastp2p Threads::Threads)
