@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include "wires.h"
 
 /* ---- one end ---- */
@@ -993,6 +995,11 @@ int main(int argc, char **argv) {
         {"sharing", sharing_case},
     };
     signal(SIGPIPE, SIG_IGN);
+    struct rlimit files; /* both ends and all programs are in this process */
+    if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 8192) {
+        files.rlim_cur = files.rlim_max < 8192 ? files.rlim_max : 8192;
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
     CHECK(!op_platform_init());
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
         if (argc < 2 || !strcmp(argv[1], cases[i].name)) {
