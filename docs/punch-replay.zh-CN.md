@@ -2,16 +2,16 @@
 
 2026-12-14 · [仓库内模块化方案](modularization.zh-CN.md)的测试设计，基线 `9f2a667`。本页定义待实现的测试和验收条件，未运行模拟实验。
 
-**第一条用例**复刻 [test_udp_nomination](../scripts/test-direct-listener.c#L294-L342)。初始绑定 A 收到请求，300 ms 后仍等确认，320 ms 时绑定 B 收到确认，应保留 B。去掉 B 的确认，推进到原等待边界，应采用 A 并标明未确认回退。两个用例都到 `T_UNDERLAY`，只比较结束状态会漏掉选错绑定的错误。
+**第一条用例**复刻 [test_udp_nomination](../tests/test_direct_listener.c#L294-L342)。初始绑定 A 收到请求，300 ms 后仍等确认，320 ms 时绑定 B 收到确认，应保留 B。去掉 B 的确认，推进到原等待边界，应采用 A 并标明未确认回退。两个用例都到 `T_UNDERLAY`，只比较结束状态会漏掉选错绑定的错误。
 
 ## 1. 两个测试层次
 
 | 目标 | 依赖与职责 |
 | --- | --- |
-| 宿主对照程序 `scripts/test-punch-replay.c` | 参考 [direct-listener](../scripts/test-direct-listener.c#L3) 的测试编译单元，包含 `client.c`，只初始化本轮需要的最小状态。先驱动 `read_udp_punch`，随后扩到 `tick_udp_punch`。单独注册宿主 CTest，复用原核心构建依赖 |
+| 宿主对照程序 `tests/punch-replay.c` | 参考 [direct-listener](../tests/test_direct_listener.c#L3) 的测试编译单元，包含 `client.c`，只初始化本轮需要的最小状态。先驱动 `read_udp_punch`，随后扩到 `tick_udp_punch`。单独注册宿主 CTest，复用原核心构建依赖 |
 | 决策库单测 `core/punch/tests/` | 使用同一事件格式和已审阅的预期结果，不包含 `client.c`，不链接 TLS、QUIC 或真实网络。P0 先定义格式，P1 开始复用样本 |
 
-保留 [direct-listener 与 flow-control 的 CMake 目标](../CMakeLists.txt#L261-L270)。前者用真实回环校准模拟器，后者也[直接包含 client.c](../scripts/test-flow-control.c#L1-L4)，验证 TCP 流控和共享状态没有回归。两者都需要重新编译和运行，首批不必为了形式改动 `test-flow-control.c`。只给新目标加替换逻辑。
+保留 [direct-listener 与 flow-control 的 CMake 目标](../CMakeLists.txt#L261-L270)。前者用真实回环校准模拟器，后者也[直接包含 client.c](../tests/test_flow_control.c#L1-L4)，验证 TCP 流控和共享状态没有回归。两者都需要重新编译和运行，首批不必为了形式改动 `test-flow-control.c`。只给新目标加替换逻辑。
 
 ## 2. 测试边界要覆盖哪些输入
 

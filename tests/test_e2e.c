@@ -1,0 +1,171 @@
+/* One node of tests/e2e.py. Uses the public interface only, like an application.
+ *
+ *   test-e2e CONFIG CA_FILE              run the forwards in CONFIG
+ *   test-e2e CONFIG CA_FILE answer      and echo what a session sends
+ *   test-e2e CONFIG CA_FILE call PEER   and send data through a session */
+#include "fastp2p_service.h"
+#include "fastp2p_session.h"
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define SERVICE "fastwire.test"
+#define CHECK(x) do { \
+        int rc_ = (x); \
+        if (rc_ < 0) { \
+            printf("FAILED %s: %s\n", #x, fastp2p_strerror(rc_)); \
+            exit(1); \
+        } \
+    } while (0)
+enum { STREAM = 1, DATAGRAM = 2, SIZE = 4 << 20, WAIT = 30000 };
+
+static fastp2p_client *client;
+
+static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
+    (void)c;
+    (void)user;
+    fprintf(stderr, "%d/%d %s\n", (int)e->type, (int)e->state, e->message ? e->message : "");
+}
+static void *run(void *arg) {
+    CHECK(fastp2p_client_run(arg));
+    return NULL;
+}
+static void stop(int signal_number) {
+    (void)signal_number;
+    _Exit(0);
+}
+static void open_channels(fastp2p_session *s) {
+    fastp2p_channel_options o = {.struct_size = sizeof(o), .id = STREAM, .kind = FASTP2P_CHANNEL_STREAM,
+                                 .priority = FASTP2P_PRIORITY_BULK};
+    CHECK(fastp2p_channel_open(s, &o));
+    o.id = DATAGRAM;
+    o.kind = FASTP2P_CHANNEL_DATAGRAM;
+    o.priority = FASTP2P_PRIORITY_REALTIME;
+    CHECK(fastp2p_channel_open(s, &o));
+}
+
+static void *echo_datagrams(void *arg) {
+    uint8_t data[FASTP2P_DATAGRAM_MAX];
+    fastp2p_datagram d = {.data = data, .capacity = sizeof(data)};
+    for (;;) {
+        int n = fastp2p_datagram_recv(arg, DATAGRAM, &d, 1, FASTP2P_INFINITE);
+        if (n < 0)
+            return NULL;
+        fastp2p_slice out = {.body = data, .body_size = d.size};
+        size_t queued;
+        fastp2p_datagram_send(arg, DATAGRAM, &out, 1, &queued);
+    }
+}
+static void answer(void) {
+    fastp2p_listen_options o = {.struct_size = sizeof(o), .service = SERVICE,
+                                .flags = FASTP2P_LISTEN_REQUIRE_KEY};
+    fastp2p_listener *listener;
+    fastp2p_session *s;
+    CHECK(fastp2p_listen(client, &o, &listener));
+    CHECK(fastp2p_listener_next(listener, FASTP2P_INFINITE, &s));
+    open_channels(s);
+    CHECK(fastp2p_session_accept(s));
+    pthread_t thread;
+    pthread_create(&thread, NULL, echo_datagrams, s);
+    static uint8_t data[65536];
+    size_t got, sent;
+    while (!fastp2p_stream_read(s, STREAM, data, sizeof(data), &got, FASTP2P_INFINITE))
+        for (size_t at = 0; at < got; at += sent)
+            CHECK(fastp2p_stream_write(s, STREAM, data + at, got - at, &sent, WAIT));
+    pthread_join(thread, NULL);
+    fastp2p_session_release(s);
+    fastp2p_listener_release(listener);
+}
+
+static uint8_t pattern(size_t i) { return (uint8_t)(i * 31 + (i >> 8) * 7 + (i >> 16)); }
+static void *send_stream(void *s) {
+    uint8_t data[65536];
+    for (size_t at = 0, sent; at < SIZE; at += sent) {
+        for (size_t i = 0; i < sizeof(data); ++i)
+            data[i] = pattern(at + i);
+        size_t left = SIZE - at < sizeof(data) ? SIZE - at : sizeof(data);
+        CHECK(fastp2p_stream_write(s, STREAM, data, left, &sent, WAIT));
+    }
+    return NULL;
+}
+static void call(const char *peer) {
+    fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = peer, .service = SERVICE,
+                                 .flags = FASTP2P_CONNECT_REQUIRE_KEY, .timeout_ms = WAIT};
+    fastp2p_session *s;
+    CHECK(fastp2p_session_connect(client, &o, &s));
+    open_channels(s);
+    fastp2p_session_info info = {.struct_size = sizeof(info)};
+    for (;;) {
+        CHECK(fastp2p_session_get_info(s, &info));
+        if (info.state == FASTP2P_SESSION_OPEN)
+            break;
+        if (info.state == FASTP2P_SESSION_CLOSED) {
+            printf("FAILED session: %d %s\n", info.close_code, info.close_reason);
+            exit(1);
+        }
+        struct timespec ts = {0, 20000000};
+        nanosleep(&ts, NULL);
+    }
+    if (info.key_status != FASTP2P_KEY_PROVEN || strlen(info.pairing_code) != 6) {
+        puts("FAILED the peer did not prove its key");
+        exit(1);
+    }
+    pthread_t thread;
+    pthread_create(&thread, NULL, send_stream, s);
+    static uint8_t data[65536];
+    for (size_t at = 0, got; at < SIZE; at += got) {
+        CHECK(fastp2p_stream_read(s, STREAM, data, sizeof(data), &got, WAIT));
+        for (size_t i = 0; i < got; ++i)
+            if (data[i] != pattern(at + i)) {
+                puts("FAILED stream data");
+                exit(1);
+            }
+    }
+    pthread_join(thread, NULL);
+    fastp2p_slice ping = {.body = "ping", .body_size = 4};
+    fastp2p_datagram reply = {.data = data, .capacity = sizeof(data)};
+    int rc = FASTP2P_ETIMEDOUT;
+    for (int i = 0; i < 20 && rc == FASTP2P_ETIMEDOUT; ++i) { /* a datagram may be lost */
+        size_t queued;
+        CHECK(fastp2p_datagram_send(s, DATAGRAM, &ping, 1, &queued));
+        rc = fastp2p_datagram_recv(s, DATAGRAM, &reply, 1, 500);
+    }
+    CHECK(rc);
+    if (reply.size != 4 || memcmp(data, "ping", 4)) {
+        puts("FAILED datagram data");
+        exit(1);
+    }
+    puts("session passed");
+    CHECK(fastp2p_session_close(s, 0, "done", 1000));
+    fastp2p_session_release(s);
+}
+
+int main(int argc, char **argv) {
+    static char config[65536];
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGTERM, stop);
+    signal(SIGPIPE, SIG_IGN);
+    FILE *f = argc >= 3 ? fopen(argv[1], "rb") : NULL;
+    if (!f || !fread(config, 1, sizeof(config) - 1, f)) {
+        fputs("Usage: test-e2e CONFIG CA_FILE [answer | call PEER]\n", stderr);
+        return 2;
+    }
+    fclose(f);
+    uint8_t seed[32];
+    CHECK(fastp2p_client_create_json(config, NULL, argv[2], event, NULL, &client));
+    CHECK(fastp2p_client_set_embedded(client, FASTP2P_EMBED_ALLOW_FORWARD));
+    CHECK(fastp2p_identity_generate(seed));
+    CHECK(fastp2p_client_set_enrollment_seed(client, seed, sizeof(seed)));
+    CHECK(fastp2p_client_start(client));
+    pthread_t thread;
+    pthread_create(&thread, NULL, run, client);
+    if (argc == 4 && !strcmp(argv[3], "answer"))
+        answer();
+    else if (argc == 5 && !strcmp(argv[3], "call"))
+        call(argv[4]);
+    pthread_join(thread, NULL);
+    return 0;
+}

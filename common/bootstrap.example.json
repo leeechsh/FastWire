@@ -1,0 +1,5 @@
+{
+  "host": "gateway.example.com",
+  "port": 27183,
+  "ca": ""
+}

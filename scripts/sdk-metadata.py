@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Include headers, examples, locked-source notices and runtime-free sample config."""
+"""Include headers, example and locked-source notices."""
 import argparse
 import json
 from pathlib import Path
@@ -9,11 +9,10 @@ PROJECT = Path(__file__).resolve().parents[1]
 SDK_FILES = {
     name: name for name in (
         'LICENSE', 'README.md',
-        'config.example.json', 'config.socks5.example.json', 'deps.lock.json',
-        'include/fastp2p.h', 'examples/embed.c',
+        'deps.lock.json', 'examples/embed.c',
+        'include/fastp2p.h', 'include/fastp2p_session.h', 'include/fastp2p_service.h',
     )
 }
-SDK_FILES['common/bootstrap.json'] = 'gateway-public.json'
 
 
 def main():

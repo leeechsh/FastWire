@@ -1,411 +1,127 @@
-name: fastp2p C clients
+name: engine
 on:
   push:
-    tags: ['fastp2p-client-v*-cslee.*', 'fastpeer-v*']
+    branches: [main]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: c-clients-${{ github.ref }}
-  # A new push supersedes an older build of the same branch, so the runner queue
-  # never waits behind a stale run. A tag build is never cancelled.
+  group: engine-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
+env:
+  DEPS: ~/fastp2p-dev/cross
 jobs:
-  preflight:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      musl_arches: ${{ steps.packaging.outputs.musl_arches }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: Packaging inputs and paths
-        id: packaging
-        run: |
-          python3 -m py_compile scripts/*.py
-          python3 scripts/test-installer.py
-          python3 scripts/test-release-assets.py
-          python3 scripts/embed-bootstrap.py --input common/bootstrap.json --output "$RUNNER_TEMP/bootstrap.h"
-          python3 scripts/check-packaging-inputs.py
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: ui/go.mod
-          cache-dependency-path: ui/go.sum
-      - name: Interface vet and tests
-        working-directory: ui
-        run: |
-          test -z "$(gofmt -l .)"
-          GOOS=darwin go vet ./...
-          GOOS=windows go vet ./...
-          GOOS=linux go vet -tags nsgotui ./...
-          go test -tags nsgotui ./...
-
-  macos:
-    needs: preflight
+  build:
+    name: ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Both targets build on the Intel image: clang cross-compiles to arm64 and
-          # the pinned dependencies take -arch arm64, so the release never waits for
-          # an arm64 runner (this repository cannot even schedule one: the label is
-          # reported as an unsupported configuration). arm64 artefacts are validated
-          # by building and packaging only - its unit tests cannot execute here.
-          - runner: macos-15-intel
-            target: macos-arm64
-            arch: arm64
-            run_tests: false
-          - runner: macos-15-intel
-            target: macos-x86_64
-            arch: x86_64
-            run_tests: true
+          # arm64 is cross-compiled here, so its tests cannot run.
+          - { target: macos-arm64, runner: macos-15-intel, options: '-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0' }
+          - { target: macos-x86_64, runner: macos-15-intel, options: '-DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0', test: true }
+          - { target: linux-x86_64, runner: ubuntu-22.04, test: true }
+          - { target: windows-x86_64, runner: ubuntu-24.04, options: '-DCMAKE_TOOLCHAIN_FILE=cmake/windows-x86_64.cmake', deps: '--windows-curl-openssl' }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - uses: actions/cache/restore@v4
-        id: dependencies
-        with:
-          path: ~/fastp2p-dev/cross
-          key: c-deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-          restore-keys: c-deps-${{ matrix.target }}-
-      - name: Build pinned dependencies
-        run: python3 scripts/build-deps.py ${{ matrix.target }}
-      - uses: actions/cache/save@v4
-        if: steps.dependencies.outputs.cache-hit != 'true'
-        with:
-          path: ~/fastp2p-dev/cross
-          key: c-deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-      - name: Build the core
+      - name: Check the version
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}" -DCMAKE_INSTALL_PREFIX="$PWD/dist/${{ matrix.target }}"
-          cmake --build build --parallel 3
-          cmake --install build --strip
-      - name: ABI, lifecycle and TLS validation
-        if: matrix.run_tests
-        run: |
-          if [ -f build/CTestTestfile.cmake ]; then
-            export OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl"
-            ctest --test-dir build --output-on-failure
-          fi
-          dist/${{ matrix.target }}/bin/fastp2p --version
-          sudo dist/${{ matrix.target }}/bin/fastp2p --check-sdwan
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: ui/go.mod
-          cache-dependency-path: ui/go.sum
-      - name: Verify the desktop update flow
-        if: matrix.run_tests
-        working-directory: ui
-        run: go test -run '^TestUpdate|^TestRollback|^TestLock' ./...
-      - name: Build and package FastPeer.app
-        run: |
-          goarch=${{ matrix.arch }}; [ "$goarch" = x86_64 ] && goarch=amd64
-          (cd ui && GOOS=darwin GOARCH=$goarch CGO_ENABLED=0 go build -tags nsgo_release -trimpath -o "$PWD/../build/fastpeer" .)
-          python3 ui/scripts/package.py --target ${{ matrix.target }} --ui build/fastpeer --core dist/${{ matrix.target }}/bin/fastp2p --out dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fastpeer-${{ matrix.target }}
-          path: dist/fastpeer-*-${{ matrix.target }}.zip
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: diagnostics-${{ matrix.target }}
-          path: |
-            build/Testing/Temporary/LastTest.log
-            build/desktop-result.json
-            build/socks/result.json
-            build/compile_commands.json
-  cross-windows:
-    needs: preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$(cat VERSION)"; fi
       - name: Install build tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get -o Acquire::Retries=4 update -qq
-          sudo apt-get -o Acquire::Retries=4 install -y gcc-mingw-w64-x86-64 ninja-build
+          sudo apt-get -o Acquire::Retries=4 install -y ninja-build iproute2 ${{ matrix.target == 'windows-x86_64' && 'gcc-mingw-w64-x86-64' || '' }}
       - uses: actions/cache@v4
         with:
-          path: ~/fastp2p-dev/cross
-          key: c-deps-windows-openssl-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-          restore-keys: |
-            c-deps-windows-
-            c-deps-cross-
-      - name: Build the Windows core
+          path: ${{ env.DEPS }}
+          key: deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+      - name: Build pinned dependencies
+        run: python3 scripts/build-deps.py ${{ matrix.target }} ${{ matrix.deps }}
+      - name: Build
         run: |
-          # The relay and control connections load device credentials from PEM files.
-          python3 scripts/build-deps.py windows-x86_64 --windows-curl-openssl
-          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
-          cmake --build build/windows --parallel 4
-          x86_64-w64-mingw32-strip --strip-all build/windows/fastp2p.exe
-          x86_64-w64-mingw32-strip --strip-unneeded build/windows/fastp2p.dll
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: ui/go.mod
-          cache-dependency-path: ui/go.sum
-      - name: Build and package the Windows tray
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel ${{ matrix.options }} \
+            -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}"
+          cmake --build build --parallel 3
+      - name: Test
+        if: matrix.test
+        run: ctest --test-dir build --output-on-failure
+      - name: Check for memory errors
+        if: matrix.target == 'linux-x86_64'
         run: |
-          python3 ui/scripts/windows-version.py
-          (cd ui && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags nsgo_release -trimpath -ldflags=-H=windowsgui -o "$PWD/../build/windows/fastpeer.exe" .)
-          (cd ui && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o ../build/windows/test-tray.exe .)
-          (cd ui && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o ../build/windows/test-tray-control.exe ./internal/control)
-          (cd ui && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o ../build/windows/test-updater.exe ./internal/updater)
-          python3 ui/scripts/package.py --target windows-x86_64 --ui build/windows/fastpeer.exe --core build/windows/fastp2p.exe --out dist
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFASTP2P_SANITIZE=ON \
+            -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}"
+          cmake --build build-san --parallel 3
+          ctest --test-dir build-san --output-on-failure
+      - name: Package
+        run: |
+          top=fastwire-$(cat VERSION)-${{ matrix.target }}
+          cmake --install build --strip --prefix "dist/$top"
+          python3 scripts/sdk-metadata.py --sdk "dist/$top"
+          if [ "${{ matrix.target }}" = windows-x86_64 ]; then
+            # The DLL needs this one; everything else comes with Windows.
+            cp "$(find /usr -name libwinpthread-1.dll -path '*x86_64-w64-mingw32*' | head -1)" "dist/$top/bin/"
+          fi
+          tar -C dist -czf "dist/$top.tar.gz" "$top"
       - uses: actions/upload-artifact@v4
         with:
-          name: fastpeer-windows-x86_64
-          path: dist/fastpeer-*-windows-x86_64.zip
+          name: fastwire-${{ matrix.target }}
+          path: dist/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: matrix.target == 'windows-x86_64'
         with:
-          name: windows-validation
+          name: windows-tests
           path: |
-            build/windows/*.exe
-            build/windows/fastp2p.dll
+            build/test-*.exe
+            build/core/*/test-*.exe
+            build/fastp2p.dll
           if-no-files-found: error
 
   windows:
-    needs: [preflight, cross-windows]
+    needs: build
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
       - uses: actions/download-artifact@v4
         with:
-          name: windows-validation
-          # The artifact holds only build/windows, so its paths start below that folder.
-          path: build/windows
-      - name: Verify Windows local status and operator isolation
-        shell: pwsh
-        run: |
-          & build/windows/test-control-windows.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Quote Go test flags: PowerShell splits an unquoted -test.v at the dot.
-          & build/windows/test-tray-control.exe '-test.v'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & build/windows/test-updater.exe '-test.v'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & build/windows/test-tray.exe '-test.v' '-test.run' '^(TestViewerMenu|TestFormActions|TestUpdateCommands|TestUpdateUI)$'
-          exit $LASTEXITCODE
-      - name: Windows client reports its version
-        shell: pwsh
-        run: |
-          $info = (Get-Item build/windows/fastpeer.exe).VersionInfo
-          $version = (Get-Content ui/VERSION -Raw).Trim()
-          if ($info.ProductName -ne 'FastPeer' -or $info.ProductVersion -ne $version) { throw 'Incorrect FastPeer PE metadata' }
-          & build/windows/fastp2p.exe --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          name: windows-tests
       - uses: actions/download-artifact@v4
         with:
-          name: fastpeer-windows-x86_64
-          path: dist
-      - name: Verify packaged tray installer on Windows PowerShell 5.1
-        shell: powershell
-        run: ./scripts/test-windows-installer.ps1
-      - name: Verify packaged tray installer on PowerShell 7
-        shell: pwsh
-        run: ./scripts/test-windows-installer.ps1
-      - name: Windows installer orders release tags
-        shell: pwsh
+          name: fastwire-windows-x86_64
+          path: package
+      - name: Test on Windows
+        shell: bash
         run: |
-          $text = Get-Content scripts/install.ps1.in -Raw
-          $functions = [regex]::Match($text, '(?s)function Get-TagKey.*?\r?\n}\r?\n.*?function Compare-TagKey.*?\r?\n}\r?\n').Value
-          if (-not $functions) { throw 'tag functions not found' }
-          Invoke-Expression $functions
-          $old = 'fastp2p-client-v2.0.204-cslee.9'
-          $cases = @(
-            @('fastpeer-v0.1.1', $old, 1), @($old, 'fastpeer-v0.1.1', -1), @('fastpeer-v0.10.0', 'fastpeer-v0.9.9', 1),
-            @('fastpeer-v0.1.1', 'fastpeer-v0.1.1', 0), @('fastp2p-client-v2.0.204-cslee.10', $old, 1))
-          foreach ($c in $cases) {
-            $got = Compare-TagKey (Get-TagKey $c[0]) (Get-TagKey $c[1])
-            if ($got -ne $c[2]) { throw "$($c[0]) vs $($c[1]): $got" }
-          }
-          foreach ($bad in @('fastpeer-v0.1', 'fastpeer-v01.1.1', 'fastpeer-v0.1.1-rc1', 'development')) {
-            if (Get-TagKey $bad) { throw "accepted $bad" }
-          }
-      - name: Public peer socket routing on Windows
-        shell: pwsh
-        run: |
-          & build/windows/test-underlay.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:FASTP2P_UNDERLAY = 'system'
-          & build/windows/test-underlay.exe
-          exit $LASTEXITCODE
-      - name: Windows startup, pipes and logs
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/windows_startup.py') {
-            python tests/windows_startup.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows native unit tests (API, platform, wire, secure, socks)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-api','test-platform','test-wire','test-secure','test-socks')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows native unit tests (update, QUIC buffer)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-update-windows','test-quic-buffer')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows service and SD-WAN unit tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-service-windows','test-sdwan-windows')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows CLI identity
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/identity_cli.py') {
-            python tests/identity_cli.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows TLS rejection
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/tls_negative.py') {
-            $env:OPENSSL_EXE = 'C:\Program Files\Git\usr\bin\openssl.exe'
-            python tests/tls_negative.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows QUIC interop
-        shell: pwsh
-        run: |
-          if ((Test-Path 'tests/quic_native.py') -and (Test-Path 'build/windows/quic-interop.exe')) {
-            python tests/quic_native.py --binary build/windows/quic-interop.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-  linux:
-    needs: preflight
-    runs-on: ubuntu-24.04
-    container:
-      image: python:3.13-slim-bookworm
-      options: --privileged
-    timeout-minutes: 35
-    steps:
-      - name: Native Debian 12 build dependencies
-        run: |
-          # This job runs inside a slim container: sh, not bash, so no arrays.
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true update -qq
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true install -y git curl wget python3 ca-certificates build-essential cmake ninja-build pkg-config openssl iproute2 iptables libwebsockets-dev libjson-c-dev libssl-dev libsqlite3-dev zstd
-      - uses: actions/checkout@v5
-      - uses: actions/cache@v4
-        with:
-          path: ~/fastp2p-dev/cross
-          key: gateway-client-deps-debian12-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-      - name: Linux dependencies
-        # The configure step resolves libcrypto and friends under FASTP2P_DEPS_ROOT, which
-        # an empty cache does not provide - the monorepo cache always had them.
-        run: python3 scripts/build-deps.py linux-x86_64
-      - name: Native build
-        run: |
-          cmake -S . -B build/client-release -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/linux-x86_64"
-          cmake --build build/client-release --parallel 3
-      - name: Native tests
-        run: |
-          if [ -f build/client-release/CTestTestfile.cmake ]; then
-            ctest --test-dir build/client-release --output-on-failure
-          fi
-          build/client-release/fastp2p --check-sdwan
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: diagnostics-linux
-          path: build/client-release/Testing/Temporary/LastTest.log
-  musl:
-    needs: preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: ${{ fromJSON(needs.preflight.outputs.musl_arches) }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Install build tools
-        run: |
-          sudo apt-get -o Acquire::Retries=4 update -qq
-          sudo apt-get -o Acquire::Retries=4 install -y ninja-build qemu-user-static
-      - uses: actions/cache@v4
-        with:
-          path: ~/musl-cross
-          key: musl-cross-${{ matrix.arch }}
-      - uses: actions/cache@v4
-        with:
-          path: ~/fastp2p-dev/musl
-          key: musl-deps-${{ matrix.arch }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
-      - name: Build static core
-        run: FASTP2P_MUSL_OUT="$PWD/build/musl" bash scripts/build-musl.sh ${{ matrix.arch }}
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: ui/go.mod
-          cache-dependency-path: ui/go.sum
-      - name: Build and package the terminal interface
-        run: |
-          arch=${{ matrix.arch }}
-          case "$arch" in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) echo "no interface for $arch"; exit 1 ;; esac
-          tar -C build/musl -xzf build/musl/fastp2p-linux-static-$arch.tar.gz fastp2p-linux-static-$arch/bin/fastp2p
-          (cd ui && GOOS=linux GOARCH=$goarch CGO_ENABLED=0 go build -tags nsgo_release,nsgotui -trimpath -o "$PWD/../build/fastpeer" .)
-          python3 ui/scripts/package.py --target linux-$arch --ui build/fastpeer --core build/musl/fastp2p-linux-static-$arch/bin/fastp2p --out dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fastpeer-linux-${{ matrix.arch }}
-          path: dist/fastpeer-*-linux-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
+          tar -C package -xzf package/*.tar.gz
+          cp package/*/bin/libwinpthread-1.dll .
+          for t in test-ip-sdk test-sdwan-proxy test-underlay; do echo "== $t"; ./$t.exe; done
+          FASTP2P_UNDERLAY=system ./test-underlay.exe
+          export PATH="$PWD:$PATH"
+          for t in core/*/test-*.exe; do echo "== $t"; "$t"; done
+
   release:
-    # The packages come from macos, cross-windows and musl. The linux and windows
-    # jobs only test the core, but a release must not ship anything they rejected.
-    environment: fastpeer-release
-    needs: [macos, cross-windows, linux, windows, musl]
-    if: github.repository == 'leeechsh/fastpeer' && (startsWith(github.ref, 'refs/tags/fastp2p-client-v') || startsWith(github.ref, 'refs/tags/fastpeer-v'))
+    needs: [build, windows]
+    if: github.repository == 'leeechsh/FastWire' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          pattern: fastpeer-*
-          path: release-input
-      - name: Publish the interface packages, update binaries and installers
+          pattern: fastwire-*
+          path: release
+          merge-multiple: true
+      - name: Publish
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          FASTPEER_RELEASE_SIGNING_KEY: ${{ secrets.FASTPEER_RELEASE_SIGNING_KEY }}
-        run: python3 scripts/publish-release.py --kind client --input release-input --output release-output
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum *.tar.gz > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "FastWire ${GITHUB_REF_NAME#v}" --generate-notes
