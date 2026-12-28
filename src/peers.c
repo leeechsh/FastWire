@@ -614,6 +614,13 @@ bool fp_peers_address(const fp_peers *p, const char *name, fp_peers_direct *out)
         }
     return false;
 }
+bool fp_peers_internet(const fp_peers *p, uint64_t now) {
+    for (const way *w = p ? p->ways : NULL; w; w = w->next)
+        if (w->carrier && !w->dead && !w->relay && !w->lan && live(w->peer, now) &&
+            fp_conn_current(w->peer->conn) == w->carrier && !fp_conn_get(w->peer->conn, now).suspect)
+            return true;
+    return false;
+}
 void fp_peers_moved(fp_peers *p) {
     for (peer *e = p ? p->peers : NULL; e; e = e->next)
         e->punches = 0, e->punch_at = 0, e->udp_failed = 0, e->udp_tried = false;

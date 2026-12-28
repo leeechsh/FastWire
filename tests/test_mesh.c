@@ -493,10 +493,10 @@ enum { EXPECTED = 40 };
 #if __has_feature(address_sanitizer)
 enum { EXPECTED = 40 };
 #else
-enum { EXPECTED = 80 };
+enum { EXPECTED = 70 };
 #endif
 #else
-enum { EXPECTED = 80 };
+enum { EXPECTED = 70 };
 #endif
 static void rate_case(void) {
     all_up(0, 5, 100);

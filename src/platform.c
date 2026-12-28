@@ -12,7 +12,6 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <net/if.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 #if !defined(__ANDROID__) || __ANDROID_API__ >= 24
 #include <ifaddrs.h>
@@ -364,14 +363,6 @@ int op_set_ip_ttl(op_socket fd, int ttl) {
     return op_setsockopt(fd, IPPROTO_IP, IP_TTL, &value, (op_socklen)sizeof(value));
 #endif
 }
-void op_tcp_set_quickack(op_socket fd) {
-    if (fd < 0)
-        return;
-#if defined(__linux__) && defined(TCP_QUICKACK)
-    int one = 1;
-    (void)op_setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, (op_socklen)sizeof(one));
-#endif
-}
 void op_tcp_set_notsent_lowat(op_socket fd, unsigned bytes) {
     if (fd < 0 || !bytes)
         return;
@@ -379,108 +370,6 @@ void op_tcp_set_notsent_lowat(op_socket fd, unsigned bytes) {
     unsigned value = bytes;
     (void)op_setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &value, (op_socklen)sizeof(value));
 #endif
-}
-int op_tcp_tx_metrics(op_socket fd, size_t *out_unsent, size_t *out_cwnd,
-                      uint64_t *out_pacing_bps, uint32_t *out_rtt_us) {
-    if (out_unsent)
-        *out_unsent = 0;
-    if (out_cwnd)
-        *out_cwnd = 0;
-    if (out_pacing_bps)
-        *out_pacing_bps = 0;
-    if (out_rtt_us)
-        *out_rtt_us = 0;
-    if (fd < 0 || !out_unsent)
-        return -1;
-#if defined(__linux__) && defined(TCP_INFO)
-    struct op_linux_tcp_info {
-        uint8_t tcpi_state;
-        uint8_t tcpi_ca_state;
-        uint8_t tcpi_retransmits;
-        uint8_t tcpi_probes;
-        uint8_t tcpi_backoff;
-        uint8_t tcpi_options;
-        uint8_t tcpi_wscale;
-        uint8_t tcpi_flags;
-        uint32_t tcpi_rto;
-        uint32_t tcpi_ato;
-        uint32_t tcpi_snd_mss;
-        uint32_t tcpi_rcv_mss;
-        uint32_t tcpi_unacked;
-        uint32_t tcpi_sacked;
-        uint32_t tcpi_lost;
-        uint32_t tcpi_retrans;
-        uint32_t tcpi_fackets;
-        uint32_t tcpi_last_data_sent;
-        uint32_t tcpi_last_ack_sent;
-        uint32_t tcpi_last_data_recv;
-        uint32_t tcpi_last_ack_recv;
-        uint32_t tcpi_pmtu;
-        uint32_t tcpi_rcv_ssthresh;
-        uint32_t tcpi_rtt;
-        uint32_t tcpi_rttvar;
-        uint32_t tcpi_snd_ssthresh;
-        uint32_t tcpi_snd_cwnd;
-        uint32_t tcpi_advmss;
-        uint32_t tcpi_reordering;
-        uint32_t tcpi_rcv_rtt;
-        uint32_t tcpi_rcv_space;
-        uint32_t tcpi_total_retrans;
-        uint64_t tcpi_pacing_rate;
-        uint64_t tcpi_max_pacing_rate;
-        uint64_t tcpi_bytes_acked;
-        uint64_t tcpi_bytes_received;
-        uint32_t tcpi_segs_out;
-        uint32_t tcpi_segs_in;
-        uint32_t tcpi_notsent_bytes;
-    } info;
-    memset(&info, 0, sizeof(info));
-    op_socklen len = (op_socklen)sizeof(info);
-    if (op_getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len))
-        return -1;
-    size_t mss = info.tcpi_snd_mss ? (size_t)info.tcpi_snd_mss : 1448u;
-    if (out_cwnd && (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_snd_cwnd) + sizeof(uint32_t))
-        *out_cwnd = (size_t)info.tcpi_snd_cwnd * mss;
-    if (out_rtt_us && (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_rtt) + sizeof(uint32_t))
-        *out_rtt_us = info.tcpi_rtt;
-    if (out_pacing_bps &&
-        (size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_pacing_rate) + sizeof(uint64_t)) {
-        uint64_t rate = info.tcpi_pacing_rate;
-        if (rate > 0u && rate != UINT64_MAX && rate != UINT64_C(0xffffffff) &&
-            rate <= UINT64_C(12500000000))
-            *out_pacing_bps = rate;
-    }
-    if ((size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_notsent_bytes) + sizeof(uint32_t)) {
-        *out_unsent = (size_t)info.tcpi_notsent_bytes;
-        return 0;
-    }
-#ifdef TIOCOUTQ
-    if ((size_t)len >= offsetof(struct op_linux_tcp_info, tcpi_unacked) + sizeof(uint32_t)) {
-        int outq = 0;
-        if (!ioctl((int)fd, TIOCOUTQ, &outq) && outq >= 0) {
-            size_t inflight = (size_t)info.tcpi_unacked * mss;
-            *out_unsent = (size_t)outq > inflight ? (size_t)outq - inflight : 0u;
-            return 0;
-        }
-    }
-#endif
-    return -1;
-#elif defined(__APPLE__) && defined(TCP_NOTSENT_LOWAT)
-    struct pollfd pfd;
-    pfd.fd = (int)fd;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
-    int rv = poll(&pfd, 1, 0);
-    if (rv < 0)
-        return -1;
-    *out_unsent = (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) ? 0u : 65536u;
-    return 0;
-#else
-    return -1;
-#endif
-}
-int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
-    return op_tcp_tx_metrics(fd, out_unsent, out_cwnd, NULL, NULL);
 }
 #if defined(_WIN32) && defined(SIO_TCP_INFO)
 static int win_tcp_snapshot(op_socket fd, TCP_INFO_v0 *info) {

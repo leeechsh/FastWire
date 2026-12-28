@@ -199,7 +199,7 @@ def inside(program, owner, number):
                     raise SystemExit(f"FAIL it took the paths {paths}")
             elif "never" in name:
                 pass
-            elif any("punch udppunch" not in b.log(n) for n in NAMES):
+            elif any("punch udp:" not in b.log(n) for n in NAMES):
                 raise SystemExit("FAIL the NATs were not punched")
             print(took)
         except BaseException:

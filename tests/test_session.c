@@ -2,6 +2,8 @@
  * Each end has its own engine thread, as an embedding application would. */
 #include "session.h"
 #include "session_key.h"
+#include "keys.h"
+#include <errno.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -79,17 +81,42 @@ static void *path_run(void *arg) {
 }
 
 /* ---- one end ---- */
+/* The only path of a connection. All have the same key here, because these
+ * tests are about what sessions do on top of it. */
+typedef struct { int fd; struct sockaddr_in to; } wire;
+static int wire_send(void *user, uint32_t id, const uint8_t *p, size_t size) {
+    const wire *w = user;
+    (void)id;
+    if (sendto(w->fd, p, size, 0, (const struct sockaddr *)&w->to, sizeof(w->to)) >= 0)
+        return 0;
+    return errno == EMSGSIZE ? 2 : errno == EAGAIN || errno == ENOBUFS;
+}
+static opq *wire_open(wire *w, const struct sockaddr_in *to, int server) {
+    w->to = *to;
+    opq_path first = {1, 1400, wire_send, w};
+    opq *q = opq_new(&first, server, test_key('q'), test_public('q'));
+    CHECK(q);
+    return q;
+}
+static int wire_step(opq *q, wire *w) {
+    static __thread uint8_t p[2048];
+    opq_path from = {1, 1400, wire_send, w};
+    ssize_t n;
+    for (int i = 0; i < 128 && (n = recv(w->fd, p, sizeof(p), 0)) > 0; ++i)
+        if (opq_path_receive(q, &from, p, (size_t)n) < 0)
+            return -1;
+    return opq_step(q);
+}
 typedef struct {
     fp_session_hub *hub;
     fp_services services;
     const char *peer;
-    int server, fd, wake[2];
+    int server, wake[2];
+    wire w;
     opq *q;
     fp_link *link;
-    bool old; /* behaves like a client without sessions */
     _Atomic int stop, lost, ready;
     uint8_t exported[32];
-    _Atomic unsigned overlay, send_overlay;
     pthread_t thread;
 } end;
 struct fastp2p_client { end e; };
@@ -102,7 +129,7 @@ static void *end_run(void *arg) {
     end *e = arg;
     uint8_t small[2048];
     while (!e->stop) {
-        struct pollfd p[2] = {{e->fd, POLLIN, 0}, {e->wake[0], POLLIN, 0}};
+        struct pollfd p[2] = {{e->w.fd, POLLIN, 0}, {e->wake[0], POLLIN, 0}};
         poll(p, 2, e->q && opq_has_more_tx(e->q) ? 0 : 2);
         while (read(e->wake[0], small, sizeof(small)) > 0) {}
         uint64_t now = op_monotonic_ns();
@@ -110,30 +137,19 @@ static void *end_run(void *arg) {
         if (e->q) {
             if (e->link)
                 fp_link_service(e->link, now);
-            if (opq_step(e->q) || e->lost) {
+            if (wire_step(e->q, &e->w) || e->lost) {
                 fp_link_free(e->link, FASTP2P_EUNREACH, "path lost");
                 e->link = NULL;
                 opq_free(e->q);
                 e->q = NULL;
             } else if (opq_ready(e->q)) {
-                if (!e->link && !e->old) {
+                if (!e->link) {
                     CHECK(!opq_export(e->q, "EXPORTER-FastPeer-session", e->exported, 32));
                     CHECK(e->link = fp_link_new(&e->services, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, told, e->server));
                 }
                 e->ready = 1;
-                if (e->link)
-                    fp_link_service(e->link, now);
-                if (e->send_overlay) {
-                    /* The tunnel encodes main=4 in little-endian order. */
-                    const uint8_t frame[] = {4, 0, 1, 0, 42};
-                    CHECK(!opq_write_datagram(e->q, frame, sizeof(frame)));
-                    e->send_overlay = 0;
-                }
-                CHECK(opq_flush_tx(e->q) >= 0);
-                /* The overlay's own datagrams must keep passing beside sessions. */
-                while (opq_read_datagram(e->q, small, sizeof(small)))
-                    if (small[0] == 4)
-                        ++e->overlay;
+                fp_link_service(e->link, now);
+                CHECK(!opq_step(e->q));
             }
         }
         fp_hub_dispatch(e->hub);
@@ -151,7 +167,7 @@ static void end_up(end *e, int server, const struct sockaddr_in *peer) {
     const char *seed = server ? seed_b : seed_a;
     e->server = server;
     e->peer = server ? "node-aaaa" : "node-bbbb";
-    CHECK(e->q = opq_new(e->fd, (const struct sockaddr *)peer, sizeof(*peer), server, NULL));
+    e->q = wire_open(&e->w, peer, server);
     CHECK(!pipe(e->wake));
     fcntl(e->wake[0], F_SETFL, O_NONBLOCK);
     fcntl(e->wake[1], F_SETFL, O_NONBLOCK);
@@ -173,15 +189,15 @@ static void ends_up(const struct sockaddr_in *peer_a, const struct sockaddr_in *
         usleep(1000);
     CHECK(A.e.ready && B.e.ready);
 }
-static void up(unsigned delay_us, unsigned loss, unsigned largest, bool old) {
+static void up(unsigned delay_us, unsigned loss, unsigned largest) {
     struct sockaddr_in a, b;
     memset(&A, 0, sizeof(A));
     memset(&B, 0, sizeof(B));
     path.queue = path.queue ? path.queue : malloc(SLOTS * sizeof(packet));
     path.fd[0] = udp(&path.at[0]);
     path.fd[1] = udp(&path.at[1]);
-    A.e.fd = udp(&a);
-    B.e.fd = udp(&b);
+    A.e.w.fd = udp(&a);
+    B.e.w.fd = udp(&b);
     path.peer[0] = a;
     path.peer[1] = b;
     path.delay_us = delay_us;
@@ -190,7 +206,6 @@ static void up(unsigned delay_us, unsigned loss, unsigned largest, bool old) {
     path.cut = 0;
     path.mbps = 0;
     path.stop = 0;
-    B.e.old = old;
     pthread_create(&path.thread, NULL, path_run, NULL);
     ends_up(&path.at[0], &path.at[1]);
 }
@@ -198,7 +213,7 @@ static void stop_end(end *e) {
     e->stop = 1;
     pthread_join(e->thread, NULL);
     fp_hub_free(e->hub);
-    close(e->fd);
+    close(e->w.fd);
     close(e->wake[0]);
     close(e->wake[1]);
 }
@@ -300,18 +315,8 @@ static void *reader(void *arg) {
 }
 
 /* ---- cases ---- */
-static void overlay(void) {
-    up(1000, 0, 1500, false);
-    A.e.send_overlay = B.e.send_overlay = 1;
-    uint64_t until = us() + 2000000;
-    while ((!A.e.overlay || !B.e.overlay) && us() < until)
-        usleep(1000);
-    CHECK(A.e.overlay && B.e.overlay);
-    down();
-}
-
 static void handshake(void) {
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     fastp2p_listener *w = serve("test.main", 0), *again = NULL;
     fastp2p_listen_options lo = {.struct_size = sizeof(lo), .service = "test.main"};
     EQ(fastp2p_listen(&B, &lo, &again), FASTP2P_ESTATE);
@@ -366,13 +371,13 @@ static void handshake(void) {
     memcpy(before, A.e.exported, 32);
     fastp2p_listener_release(w);
     down();
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     CHECK(!memcmp(A.e.exported, B.e.exported, 32) && memcmp(A.e.exported, before, 32));
     down();
     puts("handshake: ok (exporter equal on both ends, different per connection)");
 }
 static void streams(unsigned delay, unsigned loss, uint64_t size) {
-    up(delay, loss, 1500, false);
+    up(delay, loss, 1500);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     pair(w, "test.main", &a, &b);
@@ -444,7 +449,7 @@ static void *receive(void *arg) {
     return NULL;
 }
 static void datagrams(unsigned delay, unsigned largest, double mbps, unsigned size, unsigned ms) {
-    up(delay, 0, largest, false);
+    up(delay, 0, largest);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     pair(w, "test.main", &a, &b);
@@ -501,7 +506,7 @@ static uint32_t efficient(fastp2p_session *s) {
     return x.datagram_efficient;
 }
 static void sizes(void) {
-    up(2000, 0, 1500, false);
+    up(2000, 0, 1500);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     pair(w, "test.main", &a, &b);
@@ -510,7 +515,10 @@ static void sizes(void) {
     uint8_t data[FASTP2P_DATAGRAM_MAX] = {0};
     unsigned low = 0;
     uint64_t down_at = 0, up_at = 0, start = us();
+    while (efficient(a) < 1280 && us() - start < 1000000) /* a path starts small and is measured */
+        usleep(1000);
     EQ(efficient(a), 1280);
+    start = us();
     for (uint64_t t; (t = us() - start) < 6000000; usleep(1000)) {
         path.cut = t > 500000 && t < 1000000;       /* outage */
         path.largest = t > 3000000 && t < 4500000 ? 1250 : 1500; /* narrow */
@@ -533,7 +541,7 @@ static void sizes(void) {
     down();
 }
 static void limits(void) {
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     pair(w, "test.main", &a, &b);
@@ -606,7 +614,7 @@ typedef struct { fastp2p_session *s; int rc; } waiter;
  * application set it. */
 static void rate(void) {
     static const struct { unsigned cap, offered; } step[] = {{0, 10}, {0, 80}, {40, 10}, {40, 100}, {0, 0}};
-    up(2000, 0, 1500, false);
+    up(2000, 0, 1500);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     pair(w, "test.main", &a, &b);
@@ -627,7 +635,8 @@ static void rate(void) {
         bool full = step[i].cap && step[i].offered > step[i].cap;
         double want = full ? step[i].cap : step[i].offered;
         CHECK(got >= want * (full ? 0.75 : 0.95) && got <= want * 1.1 + 0.1);
-        CHECK(full ? x.send_waiting_percent > 50 : x.send_waiting_percent < 10);
+        /* Every few seconds BBR slows down for 200 ms to measure the path. */
+        CHECK(full ? x.send_waiting_percent > 50 : x.send_waiting_percent < 30);
     }
     fastp2p_session_release(a);
     fastp2p_session_release(b);
@@ -647,7 +656,7 @@ static void note(fastp2p_session *s, unsigned events, void *user) {
     noted |= events;
 }
 static void closing(void) {
-    up(5000, 10, 1500, false);
+    up(5000, 10, 1500);
     fastp2p_listener *w = serve("test.main", 0);
     fastp2p_session *a, *b;
     /* With linger everything written still arrives. */
@@ -752,7 +761,7 @@ static void *answer(void *arg) {
     return NULL;
 }
 static void parallel(void) {
-    up(500, 5, 1500, false);
+    up(500, 5, 1500);
     fastp2p_listener *w = serve("test.main", 32);
     pthread_t t[6], r[6];
     serving = 1;
@@ -863,7 +872,7 @@ static void keys(void) {
     seed_a = SEED_A;
     seed_b = SEED_B;
     memcpy(told, pub_b, 32);
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     fastp2p_listener *w = serve_keyed();
     char last[8] = "";
     for (int pinned = 0; pinned < 2; ++pinned) {
@@ -904,7 +913,7 @@ static void keys(void) {
     down();
 
     seed_b = NULL;
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     fastp2p_listen_options lo = {.struct_size = sizeof(lo), .service = "test.main", .flags = FASTP2P_LISTEN_REQUIRE_KEY};
     EQ(fastp2p_listen(&B, &lo, &w), FASTP2P_ESTATE);
     w = serve("test.main", 0);
@@ -920,7 +929,7 @@ static void keys(void) {
 
     seed_a = NULL;
     seed_b = SEED_B;
-    up(1000, 0, 1500, false);
+    up(1000, 0, 1500);
     w = serve_keyed();
     refused(w, call(NULL, 0, 0), FASTP2P_EDENIED, "caller without a key");
     fastp2p_listener_release(w);
@@ -941,7 +950,8 @@ typedef struct {
     size_t have, sent, pending, headed;
 } pipe_stream;
 static struct {
-    int fd[2], mode;
+    wire w[2];
+    int mode;
     opq *q[2]; /* 0 faces A, 1 faces B */
     bool attached[2];
     pipe_stream s[16];
@@ -1083,10 +1093,10 @@ static const opq_session_ops mid_ops = {mid_opened, mid_data, mid_acked, mid_non
 static void *mid_run(void *arg) {
     (void)arg;
     while (!mid.stop) {
-        struct pollfd p[2] = {{mid.fd[0], POLLIN, 0}, {mid.fd[1], POLLIN, 0}};
+        struct pollfd p[2] = {{mid.w[0].fd, POLLIN, 0}, {mid.w[1].fd, POLLIN, 0}};
         poll(p, 2, 1);
         for (int k = 0; k < 2; ++k) {
-            if (!mid.q[k] || opq_step(mid.q[k]))
+            if (!mid.q[k] || wire_step(mid.q[k], &mid.w[k]))
                 continue;
             if (opq_ready(mid.q[k]) && !mid.attached[k])
                 mid.attached[k] = !opq_session_attach(mid.q[k], &mid_ops, &side[k]);
@@ -1110,13 +1120,12 @@ static void between(int mode, const uint8_t *expected, unsigned flags, int code,
     mid.stop = 0;
     mid.saw_hello = mid.saw_caller = false;
     EQ(fastp2p_identity_public((const uint8_t *)SEED_A, mid.caller), 0);
-    A.e.fd = udp(&a);
-    B.e.fd = udp(&b);
+    A.e.w.fd = udp(&a);
+    B.e.w.fd = udp(&b);
     for (int k = 0; k < 2; ++k) {
-        mid.fd[k] = udp(&at[k]);
+        mid.w[k].fd = udp(&at[k]);
         mid.attached[k] = false;
-        mid.q[k] = opq_new(mid.fd[k], (struct sockaddr *)(k ? &b : &a), sizeof(a), !k, NULL);
-        CHECK(mid.q[k]);
+        mid.q[k] = wire_open(&mid.w[k], k ? &b : &a, !k);
     }
     pthread_create(&mid.thread, NULL, mid_run, NULL);
     ends_up(&at[0], &at[1]);
@@ -1134,7 +1143,7 @@ static void between(int mode, const uint8_t *expected, unsigned flags, int code,
     CHECK(!mid.saw_caller);
     for (int k = 0; k < 2; ++k) {
         opq_free(mid.q[k]);
-        close(mid.fd[k]);
+        close(mid.w[k].fd);
     }
 }
 /* A caller written by hand, which breaks the rules a real one keeps. */
@@ -1145,12 +1154,12 @@ static void rogue(int mode, const char *what) {
     mid.used = 1;
     mid.stop = 0;
     mid.closed = 0;
-    B.e.fd = udp(&b);
-    mid.fd[1] = udp(&at);
-    mid.fd[0] = -1;
+    B.e.w.fd = udp(&b);
+    mid.w[1].fd = udp(&at);
+    mid.w[0].fd = -1;
     mid.q[0] = NULL;
     mid.attached[1] = false;
-    CHECK(mid.q[1] = opq_new(mid.fd[1], (struct sockaddr *)&b, sizeof(b), 0, NULL));
+    mid.q[1] = wire_open(&mid.w[1], &b, 0);
     pipe_stream *p = &mid.s[0]; /* from 0, so it goes to B */
     memset(p, 0, sizeof(*p));
     memcpy(p->out, "FS\1\1\0\0\0", 8);
@@ -1185,14 +1194,14 @@ static void rogue(int mode, const char *what) {
     mid.stop = 1;
     pthread_join(mid.thread, NULL);
     opq_free(mid.q[1]);
-    close(mid.fd[1]);
+    close(mid.w[1].fd);
 }
 static void middle(void) {
     uint8_t pub_b[32];
     EQ(fastp2p_identity_public((const uint8_t *)SEED_B, pub_b), 0);
     seed_a = SEED_A;
     seed_b = SEED_B;
-    between(HONEST, pub_b, 0, FASTP2P_EKEY, "certificate replaced, messages relayed");
+    between(HONEST, pub_b, 0, FASTP2P_EKEY, "another connection on each side, messages relayed");
     between(HONEST, NULL, 0, FASTP2P_EKEY, "the same on first contact");
     between(CHANGE_KEY, NULL, 0, FASTP2P_EKEY, "public key replaced");
     between(REPLAY, pub_b, 0, FASTP2P_EKEY, "old proof replayed");
@@ -1214,7 +1223,6 @@ int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
 #define CASE(name, call) if (!*only || !strcmp(only, name)) call
-    CASE("overlay", overlay());
     CASE("handshake", handshake());
     CASE("streams", streams(1000, 0, 32 << 20));
     CASE("lossy", streams(5000, 10, 2 << 20));

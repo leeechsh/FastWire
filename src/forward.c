@@ -1413,7 +1413,7 @@ static void on_recover(void *user, bool recovering, uint64_t silent, uint64_t no
     p->recovering = recovering;
 }
 static bool usable(const part *p, bool direct_only) {
-    return !p->recovering && opq_session_support(fp_link_quic(p->link)) > 0 &&
+    return !p->recovering && opq_session_open(fp_link_quic(p->link)) &&
            !(direct_only && fp_link_path(p->link, NULL) == FASTP2P_PATH_SITE_RELAY);
 }
 /* The first in the list is the newest. */

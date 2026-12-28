@@ -4,10 +4,16 @@
 static op_ssize probe_sent(op_socket fd, const void *data, size_t size, int flags,
                            const struct sockaddr *peer, op_socklen len);
 #define op_underlay_sendto probe_sent
+#define fp_peers_internet connected /* what the connections say is up to the test */
 #include "client.c"
 #undef op_underlay_sendto
 #include <assert.h>
 
+static bool connection;
+bool connected(const fp_peers *p, uint64_t now) {
+    (void)p; (void)now;
+    return connection;
+}
 static int by_physical, by_system, answers_physical, answers_system, answer;
 static op_ssize probe_sent(op_socket fd, const void *data, size_t size, int flags,
                            const struct sockaddr *peer, op_socklen len) {
@@ -105,21 +111,18 @@ int main(void) {
     }
     op_underlay_set_fallback(0);
 
-    /* A direct path in use isn't moved. One being made isn't in the way (somebody connects at
-     * once), nor is one over the local network. */
+    /* A direct path in use isn't moved. One being made isn't in the way: somebody connects at
+     * once. */
     answers_system = 1;
     c->tunnels[0].state = T_PROBE;
     discover(c);
     assert(n->type == NAT_CONE && op_underlay_fallback());
     op_underlay_set_fallback(0);
-    c->tunnels[0].state = T_ACTIVE;
+    connection = true;
     by_system = 0;
     discover(c);
     assert(n->type == NAT_UNKNOWN && !by_system && !op_underlay_fallback());
-    c->tunnels[0].lan = 1;
-    discover(c);
-    assert(n->type == NAT_CONE && op_underlay_fallback());
-    op_underlay_set_fallback(0);
+    connection = false;
 
     /* A gateway on the local network never took the physical route. */
     assert(!op_addr_from_text(&c->gateway_addr[OP_FAM_V4], "127.0.0.1", 27183));

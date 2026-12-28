@@ -74,6 +74,8 @@ typedef struct {
     bool tcp;
 } fp_peers_direct;
 bool fp_peers_address(const fp_peers *, const char *peer, fp_peers_direct *);
+/* A connection works over a direct path across the internet. */
+bool fp_peers_internet(const fp_peers *, uint64_t now);
 /* The network has changed: try again soon. */
 void fp_peers_moved(fp_peers *);
 /* All of these peers. cursor starts at 0. */

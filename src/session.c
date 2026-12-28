@@ -1244,19 +1244,14 @@ void fp_hub_service(fp_session_hub *h, uint64_t now) {
     for (session *s = h->sessions; s; s = s->next) {
         if (s->state == FASTP2P_SESSION_CONNECTING && !s->link && !s->incoming) {
             fp_session_link *best = NULL;
-            bool old = false;
             for (fp_session_link *l = h->links; l; l = l->next) {
                 if (strcmp(l->peer, s->peer) || (s->direct_only && l->stats.path == FASTP2P_PATH_SITE_RELAY))
                     continue;
-                int support = opq_session_support(l->q);
-                if (support > 0 && (!best || l->created > best->created))
+                if (opq_session_open(l->q) && (!best || l->created > best->created))
                     best = l;
-                old |= support < 0;
             }
             if (best)
                 begin(s, best, now);
-            else if (old)
-                mark_closed(s, FASTP2P_EUNSUPPORTED, "the peer has no session support");
         }
         if ((s->state == FASTP2P_SESSION_CONNECTING || s->state == FASTP2P_SESSION_PENDING) &&
             now >= s->deadline) {

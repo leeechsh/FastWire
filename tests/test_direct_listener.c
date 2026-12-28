@@ -1,5 +1,5 @@
-/* Exercise the fixed listener with a real QUIC Initial generated on loopback.
- * Only the source address passed to dispatch is substituted, to emulate NAT. */
+/* The punches, the listeners that they may use and what the gateway says, all
+ * on this computer. */
 /* What the mesh and the connections say is up to the test. */
 #define fp_mesh_get fake_mesh_get
 #define fp_peers_address fake_peers_address
@@ -8,53 +8,6 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <time.h>
-
-/* Populate the fixed TCP listener's pending queue with a framed handshake. */
-static int try_tcp(const char *ip) {
-    fastp2p_client *c = calloc(1, sizeof(*c));
-    assert(c);
-    c->listener[0] = c->listener[1] = -1;
-    for (int i = 0; i < NP; ++i)
-        c->pending[i].fd = -1;
-    tunnel *t = &c->tunnels[0];
-    t->id = 42;
-    t->state = T_TCP_CONNECT;
-    t->server = 1;
-    t->transport = FASTP2P_TRANSPORT_TCP;
-    t->fd = t->listen_fd = t->alternate_fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
-    t->udp_sample.fd = t->probes[0].fd = t->probes[1].fd = -1;
-    t->tcp_direct_port = 6098;
-    t->peer_ready[0] = 1;
-    address_copy(t->peer_text[0], "198.51.100.10");
-    json_object *j = json_tokener_parse("{\"v4Pool\":[\"203.0.113.7\"]}");
-    assert(j);
-    learn_peer_v4_egress_pool(c, t, j);
-    json_object_put(j);
-    int pair[2];
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
-    assert(!fcntl(pair[0], F_SETFL, O_NONBLOCK));
-    pending *p = &c->pending[0];
-    p->fd = pair[0];
-    p->deadline = mono() + NS;
-    assert(!op_addr_from_text(&p->peer, ip, 54146));
-    uint8_t id[8];
-    op_put64(id, t->id);
-    tcp_iperf_stream mask = {0};
-    assert(!tcp_begin_tx_iperf(&p->rx, &mask));
-    assert(!tcp_iperf_frame_add(&p->rx, &mask, 4, 2, id, sizeof(id)));
-    tick_accept(c, mono());
-    int ok = t->state == T_ACTIVE;
-    if (t->fd >= 0)
-        op_close(t->fd);
-    if (p->fd >= 0)
-        op_close(p->fd);
-    op_close(pair[1]);
-    op_buffer_clear(&t->tx);
-    op_buffer_clear(&t->rx);
-    op_buffer_clear(&p->rx);
-    free(c);
-    return ok;
-}
 
 static op_addr endpoint(const char *ip, uint16_t port) {
     op_addr a;
@@ -69,15 +22,64 @@ static int has_endpoint(const op_addr *targets, unsigned n, const char *ip, uint
     return 0;
 }
 
+/* Two clients that the gateway has brought together for a punch. */
+static void meet(fastp2p_client *c[2], int transport) {
+    static const uint8_t secret[FP_PROOF_SECRET] = "for both ends";
+    static const char *const names[] = {"node-alpha", "node-bravo"};
+    for (int i = 0; i < 2; ++i) {
+        assert((c[i] = calloc(1, sizeof(*c[i]))));
+        c[i]->listener[0] = c[i]->listener[1] = c[i]->udp_listener[0] = c[i]->udp_listener[1] = -1;
+        for (int k = 0; k < NP; ++k)
+            c[i]->pending[k].fd = -1;
+        for (int k = 0; k < NT; ++k)
+            tunnel_reset_empty(&c[i]->tunnels[k]);
+        strcpy(c[i]->node, names[i]);
+        assert((c[i]->hub = fp_hub_new(client_sdwan_wakeup, c[i])));
+        fp_services_add(&c[i]->services, fp_hub_ops(), c[i]->hub);
+        fp_peers_options o = {.services = &c[i]->services, .self = c[i]->node, .listeners = c[i]->udp_listener};
+        assert((c[i]->peers = fp_peers_new(&o)));
+        assert(!fp_peers_set_key(c[i]->peers, test_key('a' + i)));
+        tunnel *t = &c[i]->tunnels[0];
+        t->state = transport == FASTP2P_TRANSPORT_TCP ? T_TCP_CONNECT : T_PUNCH;
+        t->id = 77;
+        t->transport = transport;
+        t->initiator = !i;
+        t->server = i;
+        fp_punch p = {.peer = names[!i], .key = test_public('a' + !i), .id = t->id, .secret = secret,
+                      .initiator = !i, .tcp = transport == FASTP2P_TRANSPORT_TCP};
+        assert((t->attempt = fp_attempt_new(c[i]->peers, &p, mono())));
+        fp_attempt_agree(t->attempt, 0, mono());
+    }
+}
+static void serve(fastp2p_client *c[2]) {
+    for (int i = 0; i < 2; ++i) {
+        fp_peers_receive(c[i]->peers, mono());
+        fp_peers_service(c[i]->peers, mono());
+    }
+}
+static void part(fastp2p_client *c[2]) {
+    for (int i = 0; i < 2; ++i) {
+        close_cgn_sidecar(&c[i]->tunnels[0]);
+        fp_attempt_free(c[i]->tunnels[0].attempt);
+        fp_peers_free(c[i]->peers);
+        fp_hub_free(c[i]->hub);
+        if (c[i]->udp_listener[OP_FAM_V4] >= 0)
+            op_close(c[i]->udp_listener[OP_FAM_V4]);
+        if (c[i]->listener[OP_FAM_V4] >= 0)
+            op_close(c[i]->listener[OP_FAM_V4]);
+        free(c[i]);
+    }
+}
+
 /* Replay the 62418/4741 discrepancy with synthetic public endpoints. */
 static void test_udp_verification(void) {
-    fastp2p_client *c = calloc(1, sizeof(*c));
-    assert(c);
+    fastp2p_client *both[2], *c;
+    meet(both, FASTP2P_TRANSPORT_QUIC);
+    c = both[0];
     tunnel *t = &c->tunnels[0], *peer = &c->tunnels[1];
     const uint64_t now = mono();
     t->peer_id = 42;
     t->transport = FASTP2P_TRANSPORT_QUIC;
-    strcpy(t->mode, "udppunch");
     t->family = OP_FAM_V4;
     t->state = T_PUNCH;
     t->local_port = 62418;
@@ -120,10 +122,7 @@ static void test_udp_verification(void) {
     /* Only an expired, negotiated direct punch counts partial evidence. */
     t->path_check = 1;
     t->punch_rx_logged = 1;
-    t->relay_wait = 1;
-    assert(!mapping_retry(c, t, now, 1));
-    t->relay_wait = 0;
-    t->state = T_QUIC;
+    t->state = T_PROOF;
     assert(!mapping_retry(c, t, now, 1));
     t->state = T_PUNCH;
     t->udp_sub1_seen = 1;
@@ -190,7 +189,7 @@ static void test_udp_verification(void) {
     assert(op_integer(j, "udpMultiEgressPreserved") == 1);
     assert(t->own_udp_multi_egress_preserved && !udp_path_enabled(t));
     json_object_put(j);
-    free(c);
+    part(both);
 }
 
 static void test_egress(void) {
@@ -420,57 +419,13 @@ static void test_mixed_tcp_connect(void) {
     free(c);
 }
 
-/* Drive the legacy UDP receiver with real datagrams and a synthetic clock. */
-static void test_udp_nomination(int confirmed) {
-    fastp2p_client *c = calloc(1, sizeof(*c));
-    assert(c);
-    tunnel *t = &c->tunnels[0];
-    t->state = T_PUNCH;
-    t->id = 42;
-    t->transport = FASTP2P_TRANSPORT_QUIC;
-    t->udp_punch_role = UDP_PUNCH_RECEIVE;
-    t->fd = socket_bound(1, "127.0.0.1", 0, 0);
-    t->udp_candidates[0] = socket_bound(1, "127.0.0.1", 0, 0);
-    t->udp_candidate_count = 1;
-    op_socket sender = socket_bound(1, "127.0.0.1", 0, 0);
-    assert(t->fd >= 0 && t->udp_candidates[0] >= 0 && sender >= 0);
-    op_addr first = endpoint("127.0.0.1", socket_port(t->fd));
-    op_addr second = endpoint("127.0.0.1", socket_port(t->udp_candidates[0]));
-    op_addr peer = endpoint("127.0.0.1", socket_port(sender));
-    json_object *j = json_tokener_parse("{\"id\":42}");
-    uint64_t now = mono();
-    t->deadline = now + 3 * NS;
-    assert(!udp_packet(sender, &first, 4, 0, j));
-    op_pollfd readable = {t->fd, POLLIN, 0};
-    assert(op_poll(&readable, 1, 1000) == 1);
-    read_udp_punch(c, 0, peer, j, now);
-    assert(t->udp_sub0_seen && !t->udp_sub1_seen);
-    read_udp_punch(c, 0, peer, j, now + 300 * MS);
-    assert(t->state == T_PUNCH && t->udp_candidate_count == 1);
-    if (confirmed) {
-        assert(!udp_packet(sender, &second, 4, 2, j));
-        readable = (op_pollfd){t->udp_candidates[0], POLLIN, 0};
-        assert(op_poll(&readable, 1, 1000) == 1);
-        read_udp_punch(c, 0, peer, j, now + 320 * MS);
-    } else {
-        read_udp_punch(c, 0, peer, j, now + UDP_PUNCH_MULTIPATH_WAIT);
-    }
-    assert(t->state == T_UNDERLAY && !t->udp_candidate_count);
-    assert(socket_port(t->fd) == op_addr_port(confirmed ? &second : &first));
-    json_object_put(j);
-    op_close(t->fd);
-    op_close(sender);
-    free(c);
-}
-
-/* An ordered window decides who sends first, except through a relay. */
+/* An ordered window decides who sends first. */
 static void test_udp_role(void) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
     tunnel *t = &c->tunnels[0];
     t->family = OP_FAM_V4;
     t->transport = FASTP2P_TRANSPORT_QUIC;
-    strcpy(t->mode, "udppunch");
     t->peer_ready[OP_FAM_V4] = 1;
     strcpy(t->peer_text[OP_FAM_V4], "203.0.113.9");
     strcpy(t->mapped_text[OP_FAM_V4], "198.51.100.7");
@@ -480,9 +435,6 @@ static void test_udp_role(void) {
     t->sym_base = t->remote_ports[OP_FAM_V4] = 34000;
     t->sym_count = 128;
     assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND);
-    t->relay_wait = 1;
-    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY);
-    t->relay_wait = 0;
     t->sym_count = 0;
     assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY);
     t->udp_punch_kind = 2;
@@ -513,25 +465,6 @@ static void test_filtered_egress_and_path_preference(void) {
     assert(t->peer_v4_egress_multi && t->peer_v4_pool_added_extra && t->peer_pool_addr_count == 3);
     json_object_put(j);
 
-    app rule = {.transport = FASTP2P_TRANSPORT_QUIC};
-    strcpy(rule.peer, "remote-test");
-    for (int i = 0; i < 4; ++i) {
-        t[i].state = T_ACTIVE;
-        t[i].keyed = t[i].key_acked = t[i].cert_checked = 1;
-        t[i].transport = rule.transport;
-        t[i].active_since = (unsigned)i + 1;
-        strcpy(t[i].peer, rule.peer);
-    }
-    t[0].relay_wait = t[0].relay_ready = 1;
-    strcpy(t[0].relay_peer, rule.peer);
-    t[1].transport = FASTP2P_TRANSPORT_TCP;
-    assert(active_rule_tunnel(c, &rule) == 3); /* the latest direct one */
-    t[3].key_acked = 0;
-    assert(active_rule_tunnel(c, &rule) == 2);
-    t[2].key_acked = 0;
-    assert(active_rule_tunnel(c, &rule) == 0);
-    rule.no_relay = 1;
-    assert(active_rule_tunnel(c, &rule) == -1);
     free(c);
 }
 
@@ -755,20 +688,20 @@ static void test_gateway_stream_recovery(void) {
     /* Replay both observed failures through cleanup without network I/O. */
     c->gateway_dual = c->reconnect_attempt = 0;
     c->node_id = 251;
-    c->tunnels[0].state = T_ACTIVE;
-    c->tunnels[0].transport = FASTP2P_TRANSPORT_QUIC;
-    c->tunnels[0].keyed = c->tunnels[0].key_acked = c->tunnels[0].cert_checked = 1;
+    for (int i = 0; i < NT; ++i)
+        tunnel_reset_empty(&c->tunnels[i]);
     for (unsigned i = 0; i < 2; ++i) {
         uint64_t begin = mono();
         if (begin <= 24 * NS)
             break; /* machine just booted, synthetic boundary tests above still run */
+        c->tunnels[0].state = T_PUNCH;
         c->ws_connected_at = begin - 24 * NS;
         c->last_rx = begin - 21776 * MS;
         c->login_ok = c->report_ok = c->ws_connected = 1;
         c->reports.until = begin + NS;
         gateway_failed_curl(c, i ? CURLE_SEND_ERROR : CURLE_RECV_ERROR);
         assert(c->state == FASTP2P_RECONNECTING && !c->ws_connected && !c->reports.until);
-        assert(tunnel_ready(&c->tunnels[0]));
+        assert(!c->tunnels[0].state); /* nobody could tell the peer about it */
         uint64_t delay = i ? NS : 100 * MS;
         assert(c->reconnect_at >= begin + delay && c->reconnect_at <= mono() + delay);
         assert(c->gateway_early_retry_after >= begin + 60 * NS || i == 1);
@@ -884,7 +817,7 @@ static void test_peer_presence(void) {
     const char offline[] = "{\"peerNode\":\"FastRemote\",\"online\":0}";
     const char online[] = "{\"peerNode\":\"FastRemote\",\"online\":1}";
     const char push[] = "{\"node\":\"FastRemote\"}";
-    const char error[] = "{\"error\":1,\"detail\":\"peer offline\",\"peer\":\"FastRemote\"}";
+    const char ended[] = "{\"peer\":\"FastRemote\",\"reason\":\"offline\"}";
     assert(snapshot_presence(c) == -1);
     control_message(c, 7, 1, (const uint8_t *)missing, strlen(missing));
     assert(snapshot_presence(c) == -1 && !op_buffer_size(&c->ws_tx));
@@ -902,7 +835,7 @@ static void test_peer_presence(void) {
     assert(!op_buffer_size(&c->ws_tx));
     control_message(c, 3, PUSH_ONLINE, (const uint8_t *)push, strlen(push));
     assert(snapshot_presence(c) == 1);
-    control_message(c, 3, 0, (const uint8_t *)error, strlen(error));
+    control_message(c, MAIN_MEET, MEET_END, (const uint8_t *)ended, strlen(ended));
     assert(snapshot_presence(c) == 0);
     control_message(c, 7, 1, (const uint8_t *)online, strlen(online));
     assert(snapshot_presence(c) == 1);
@@ -915,13 +848,6 @@ static void test_peer_presence(void) {
      * refreshes do not trigger lookups, and the next tick reaches peer 5. */
     c->ws = (CURL *)c;
     c->report_ok = c->ws_connected = 1;
-    c->apps[0].used = c->apps[0].synced = 1;
-    strcpy(c->apps[0].peer, s.peers[0].node);
-    tunnel *t = &c->tunnels[0];
-    strcpy(t->peer, c->apps[0].peer);
-    t->state = T_ACTIVE;
-    t->keyed = t->key_acked = 1;
-    t->transport = FASTP2P_TRANSPORT_TCP;
     fp_route_stats quiet = {0};
     members[0] = (fp_mesh_status){.kind = FP_ROUTE_DIRECT, .traffic = &quiet};
     s.peer_count = 6;
@@ -947,7 +873,41 @@ static void test_peer_presence(void) {
     free(c);
 }
 
-/* A punch for sessions that also tries the private address of the peer, as in
+/* A TCP connection to the listening port belongs to the punch whose proof it
+ * brings, from whatever address. Others are closed. */
+static void test_tcp_listener(void) {
+    fastp2p_client *c[2];
+    op_addr at;
+    meet(c, FASTP2P_TRANSPORT_TCP);
+    tunnel *a = &c[0]->tunnels[0], *b = &c[1]->tunnels[0];
+    c[1]->listener[OP_FAM_V4] = socket_bound(0, "127.0.0.1", 0, BIND_PEER_LISTENER);
+    assert(c[1]->listener[OP_FAM_V4] >= 0 && !op_listen(c[1]->listener[OP_FAM_V4], 4));
+    assert(!op_addr_socketname(c[1]->listener[OP_FAM_V4], &at));
+    op_socket own = socket_bound(0, "127.0.0.1", 0, BIND_DEFAULT), stranger = socket_bound(0, "127.0.0.1", 0, BIND_DEFAULT);
+    assert(own >= 0 && stranger >= 0);
+    assert(!op_connect(stranger, &at.u.sa, at.len) || errno == EINPROGRESS);
+    assert(!op_connect(own, &at.u.sa, at.len) || errno == EINPROGRESS);
+    op_pollfd open[2] = {{own, POLLOUT, 0}, {stranger, POLLOUT, 0}};
+    assert(op_poll(&open[0], 1, 1000) == 1 && op_poll(&open[1], 1, 1000) == 1);
+    uint8_t noise[2 + FP_PROOF_SIZE] = {0};
+    op_put16(noise, FP_PROOF_SIZE);
+    assert(send(stranger, noise, sizeof(noise), 0) == sizeof(noise));
+    assert((a->way = fp_attempt_stream(a->attempt, own, NULL, 0, mono())));
+    a->fd = -1;
+    for (uint64_t end = mono() + 3 * NS; mono() < end &&
+         (fp_attempt_result(a->attempt) != 1 || fp_attempt_result(b->attempt) != 1); op_sleep_ms(2)) {
+        tick_accept(c[1], mono());
+        serve(c);
+    }
+    assert(fp_attempt_result(a->attempt) == 1 && fp_attempt_result(b->attempt) == 1 && b->way);
+    op_pollfd closed = {stranger, POLLIN, 0};
+    assert(op_poll(&closed, 1, 1000) == 1 && recv(stranger, noise, sizeof(noise), 0) <= 0);
+    for (int i = 0; i < NP; ++i)
+        assert(c[1]->pending[i].fd < 0);
+    op_close(stranger);
+    part(c);
+}
+/* A punch that also tries the private address of the peer, as in
  * two networks behind one router. Once at the listening port of the peer, once
  * at the extra socket that the peer opened for it. */
 static void test_private_proof(void) {
@@ -957,31 +917,10 @@ static void test_private_proof(void) {
         return;
     }
     for (int extra = 0; extra < 2; ++extra) {
-        static const uint8_t secret[FP_SESSION_SECRET] = "for both ends";
-        static const char *const names[] = {"node-alpha", "node-bravo"};
         fastp2p_client *c[2];
         op_addr at;
-        for (int i = 0; i < 2; ++i) {
-            assert((c[i] = calloc(1, sizeof(*c[i]))));
-            c[i]->listener[0] = c[i]->listener[1] = c[i]->udp_listener[0] = c[i]->udp_listener[1] = -1;
-            strcpy(c[i]->node, names[i]);
-            assert((c[i]->hub = fp_hub_new(client_sdwan_wakeup, c[i])));
-            fp_services_add(&c[i]->services, fp_hub_ops(), c[i]->hub);
-            fp_peers_options o = {.services = &c[i]->services, .self = c[i]->node, .listeners = c[i]->udp_listener};
-            assert((c[i]->peers = fp_peers_new(&o)));
-            assert(!fp_peers_set_key(c[i]->peers, test_key('a' + i)));
-            tunnel *t = &c[i]->tunnels[0];
-            t->state = T_PUNCH;
-            t->id = 77;
-            t->transport = FASTP2P_TRANSPORT_QUIC;
-            t->initiator = !i;
-            t->server = i;
-            t->fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
-            t->priv_sidecar_mode = 1;
-            fp_punch p = {.peer = names[!i], .key = test_public('a' + !i), .id = t->id, .secret = secret, .initiator = !i};
-            assert((t->attempt = fp_attempt_new(c[i]->peers, &p, mono())));
-            fp_attempt_agree(t->attempt, 0, mono());
-        }
+        meet(c, FASTP2P_TRANSPORT_QUIC);
+        c[0]->tunnels[0].priv_sidecar_mode = c[1]->tunnels[0].priv_sidecar_mode = 1;
         tunnel *a = &c[0]->tunnels[0], *b = &c[1]->tunnels[0];
         op_socket fd = socket_bound(1, NULL, 0, BIND_DEFAULT);
         assert(fd >= 0 && !op_addr_socketname(fd, &at));
@@ -1005,26 +944,55 @@ static void test_private_proof(void) {
             tick_cgn_sidecar(c[1], 0, mono());
             while (!extra && (n = op_recvfrom(fd, data, sizeof(data), MSG_DONTWAIT, &from.u.sa, &from.len)) > 0)
                 dispatch_udp_listener(c[1], OP_FAM_V4, &from, data, (size_t)n, mono());
-            fp_peers_receive(c[0]->peers, mono());
-            fp_peers_service(c[0]->peers, mono());
-            fp_peers_receive(c[1]->peers, mono());
-            fp_peers_service(c[1]->peers, mono());
+            serve(c);
         }
         assert(fp_attempt_result(a->attempt) == 1 && fp_attempt_result(b->attempt) == 1);
         assert(!b->side_way == !extra && b->cgn_udp_sidecar_fd == -1);
         /* The listening socket is in use: no new punch may borrow it. */
         assert(udp_listener_shared_busy(c[1], -1, OP_FAM_V4) == !extra);
-        for (int i = 0; i < 2; ++i) {
-            tunnel *t = &c[i]->tunnels[0];
-            close_cgn_sidecar(t);
-            fp_attempt_free(t->attempt);
-            fp_peers_free(c[i]->peers);
-            fp_hub_free(c[i]->hub);
-            if (c[i]->udp_listener[OP_FAM_V4] >= 0)
-                op_close(c[i]->udp_listener[OP_FAM_V4]);
-            free(c[i]);
-        }
+        part(c);
     }
+}
+/* Drive the UDP receiver with real datagrams and a synthetic clock. */
+static void test_udp_nomination(int confirmed) {
+    fastp2p_client *both[2], *c;
+    meet(both, FASTP2P_TRANSPORT_QUIC);
+    c = both[1];
+    tunnel *t = &c->tunnels[0];
+    t->udp_punch_role = UDP_PUNCH_RECEIVE;
+    t->fd = socket_bound(1, "127.0.0.1", 0, 0);
+    t->udp_candidates[0] = socket_bound(1, "127.0.0.1", 0, 0);
+    t->udp_candidate_count = 1;
+    op_socket sender = socket_bound(1, "127.0.0.1", 0, 0);
+    assert(t->fd >= 0 && t->udp_candidates[0] >= 0 && sender >= 0);
+    op_addr first = endpoint("127.0.0.1", socket_port(t->fd));
+    op_addr second = endpoint("127.0.0.1", socket_port(t->udp_candidates[0]));
+    op_addr peer = endpoint("127.0.0.1", socket_port(sender));
+    json_object *j = json_tokener_parse("{\"id\":77}");
+    uint64_t now = mono();
+    t->deadline = now + 3 * NS;
+    assert(!udp_packet(sender, &first, 4, 0, j));
+    op_pollfd readable = {t->fd, POLLIN, 0};
+    assert(op_poll(&readable, 1, 1000) == 1);
+    read_udp_punch(c, 0, peer, j, now);
+    assert(t->udp_sub0_seen && !t->udp_sub1_seen);
+    read_udp_punch(c, 0, peer, j, now + 300 * MS);
+    assert(t->state == T_PUNCH && t->udp_candidate_count == 1);
+    if (confirmed) {
+        assert(!udp_packet(sender, &second, 4, 2, j));
+        readable = (op_pollfd){t->udp_candidates[0], POLLIN, 0};
+        assert(op_poll(&readable, 1, 1000) == 1);
+        read_udp_punch(c, 0, peer, j, now + 320 * MS);
+    } else {
+        read_udp_punch(c, 0, peer, j, now + UDP_PUNCH_MULTIPATH_WAIT);
+    }
+    assert(t->state == T_PROOF && !t->udp_candidate_count && t->fd == -1);
+    op_socket chosen = fp_attempt_undial(t->attempt, t->way);
+    assert(socket_port(chosen) == op_addr_port(confirmed ? &second : &first));
+    json_object_put(j);
+    op_close(chosen);
+    op_close(sender);
+    part(both);
 }
 /* Each socket opens the way step by step, goes no further than its limit, and is
  * ordinary again once the peer has answered or the time is over. */
@@ -1072,6 +1040,7 @@ static void test_opening_ttl(void) {
 int main(void) {
     test_opening_ttl();
     test_private_proof();
+    test_tcp_listener();
     test_peer_presence();
     test_update_handler();
     test_gateway_stream_recovery();
@@ -1103,63 +1072,5 @@ int main(void) {
     test_udp_role();
     test_udp_nomination(0);
     test_udp_nomination(1);
-    assert(try_tcp("198.51.100.10"));
-    assert(!try_tcp("203.0.113.8"));
-    int tcp = try_tcp("203.0.113.7");
-    assert(tcp);
-    fastp2p_client *c = calloc(1, sizeof(*c));
-    assert(c);
-    tunnel *t = &c->tunnels[0];
-    t->state = T_UDP_DIRECT;
-    t->id = UINT64_C(0x123456789abcde);
-    t->server = 1;
-    t->transport = FASTP2P_TRANSPORT_QUIC;
-    t->peer_ready[OP_FAM_V4] = 1;
-    t->deadline = mono() + 10 * NS;
-    t->fd = t->probes[0].fd = t->probes[1].fd = -1;
-    address_copy(t->peer_text[OP_FAM_V4], "198.51.100.10");
-    op_addr dst, alternate, unknown;
-    op_socket rx = socket_bound(1, "127.0.0.1", 0, 0);
-    op_socket tx = socket_bound(1, "127.0.0.1", 0, 0);
-    assert(rx >= 0 && tx >= 0);
-    c->udp_listener[OP_FAM_V4] = rx;
-    t->udp_direct_port = socket_port(rx);
-    assert(!op_addr_from_text(&dst, "127.0.0.1", t->udp_direct_port));
-    assert(!op_addr_from_text(&alternate, "203.0.113.7", 54840));
-    assert(!op_addr_from_text(&unknown, "203.0.113.8", 54840));
-    uint8_t id[8], buf[2048];
-    op_put64(id, t->id);
-    opq *dial = opq_dial_listener(tx, &dst.u.sa, dst.len, id, NULL);
-    assert(dial && !opq_step(dial));
-    op_addr observed = {0};
-    observed.len = sizeof(observed.u.storage);
-    op_pollfd pfd = {rx, POLLIN, 0};
-    assert(op_poll(&pfd, 1, 1500) > 0);
-    op_ssize n = op_recvfrom(rx, buf, sizeof(buf), MSG_DONTWAIT, &observed.u.sa, &observed.len);
-    assert(n >= 1200 && opq_initial_tunnel_id(buf, (size_t)n, id) && op_u64(id) == t->id);
-    json_object *j = json_tokener_parse(
-        "{\"symBase\":12345,\"symCount\":128,\"udpPoolBlades\":[\"203.0.113.7\",12345,0]}");
-    assert(j);
-    learn_sym_window_client(c, t, j);
-    json_object_put(j);
-    assert(t->peer_udp_blade_count == 1);
-    dispatch_udp_listener(c, OP_FAM_V4, &unknown, buf, (size_t)n, mono());
-    assert(!t->quic);
-    ++t->id;
-    dispatch_udp_listener(c, OP_FAM_V4, &alternate, buf, (size_t)n, mono());
-    assert(!t->quic);
-    --t->id;
-    dispatch_udp_listener(c, OP_FAM_V4, &alternate, buf, (size_t)n, t->deadline);
-    assert(!t->quic);
-    dispatch_udp_listener(c, OP_FAM_V4, &alternate, buf, (size_t)n, mono());
-    int accepted = t->quic && t->state == T_QUIC && t->remote_port == 54840 &&
-                   op_addr_equal(&t->peer_addr, &alternate);
-    assert(accepted);
-    if (t->quic)
-        opq_free(t->quic);
-    opq_free(dial);
-    op_close(rx);
-    op_close(tx);
-    free(c);
     return 0;
 }

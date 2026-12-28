@@ -117,8 +117,6 @@ int op_addr_peername(op_socket fd, op_addr *out);
 #define OP_IFNAME_MAX 64
 const char *op_socket_interface(op_socket fd, const op_addr *local, unsigned packet_index,
                                 char name[OP_IFNAME_MAX]);
-op_ssize op_underlay_send_index(op_socket, const void *, size_t, int, const struct sockaddr *,
-                                op_socklen, unsigned *);
 
 int op_platform_init(void);
 int op_hostname(char *out, size_t capacity);
@@ -159,11 +157,7 @@ int op_setsockopt(op_socket fd, int level, int option, const void *value, op_soc
 int op_getsockopt(op_socket fd, int level, int option, void *value, op_socklen *length);
 int op_reuse_socket(op_socket fd);
 int op_set_ip_ttl(op_socket fd, int ttl);
-void op_tcp_set_quickack(op_socket fd);
 void op_tcp_set_notsent_lowat(op_socket fd, unsigned bytes);
-int op_tcp_tx_metrics(op_socket fd, size_t *out_unsent, size_t *out_cwnd,
-                      uint64_t *out_pacing_bps, uint32_t *out_rtt_us);
-int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd);
 int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf);
 #ifdef _WIN32
 typedef struct {

@@ -612,7 +612,7 @@ static void identity(void) {
 }
 /* Someone in the middle ends both handshakes and passes on what they carry. */
 static opq *mid[2];
-static _Atomic int mid_stop, mid_passed;
+static _Atomic int mid_stop, mid_ready;
 static int mid_send(void *user, uint32_t id, const uint8_t *data, size_t size) {
     int i = (int)(intptr_t)user - 1; /* 0 faces A on the direct wire, 1 faces B on the relay */
     uint8_t p[1500];
@@ -630,12 +630,8 @@ static void *mid_run(void *arg) {
                 if (b[0] == DATA)
                     opq_path_receive(mid[i], &at, b + FP_CONN_HEAD, (size_t)n - FP_CONN_HEAD);
             opq_step(mid[i]);
-            size_t n = opq_ready(mid[0]) && opq_ready(mid[1]) ? opq_read(mid[i], b, sizeof(b)) : 0;
-            if (n) {
-                opq_write(mid[!i], b, n);
-                mid_passed += (int)n;
-            }
         }
+        mid_ready |= opq_ready(mid[0]) && opq_ready(mid[1]);
         nap(1);
     }
     return NULL;
@@ -650,9 +646,9 @@ static void refused(int how) {
     if (middle) {
         for (int i = 0; i < 2; ++i) {
             opq_path first = {FIRST_ID, 1280, mid_send, (void *)(intptr_t)(i + 1)};
-            CHECK(mid[i] = opq_new_routed(&first, !i, test_key('m'), test_public(i ? 'b' : 'a')));
+            CHECK(mid[i] = opq_new(&first, !i, test_key('m'), test_public(i ? 'b' : 'a')));
         }
-        mid_stop = mid_passed = 0;
+        mid_stop = mid_ready = 0;
     }
     end_up(&B.e, 1, 0);
     end_up(&A.e, 0, 0);
@@ -677,7 +673,7 @@ static void refused(int how) {
     if (middle) {
         mid_stop = 1;
         pthread_join(t, NULL);
-        CHECK(!mid_passed);
+        CHECK(!mid_ready);
         opq_free(mid[0]);
         opq_free(mid[1]);
     }

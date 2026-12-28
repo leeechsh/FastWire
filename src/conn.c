@@ -214,7 +214,7 @@ fp_conn *fp_conn_new(const fp_conn_options *o, uint64_t now) {
     c->kind = o->first.kind;
     c->stream = o->first.stream;
     opq_path first = path_of(find(c, c->first), c->last_id);
-    if (!(c->q = opq_new_routed(&first, !c->client, o->key, c->peer_key))) {
+    if (!(c->q = opq_new(&first, !c->client, o->key, c->peer_key))) {
         free(c);
         return NULL;
     }
@@ -362,7 +362,7 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
             return ended(c, FASTP2P_EUNREACH, "the connection was lost");
         fp_link_service(c->link, now);
     }
-    return opq_flush_tx(c->q) < 0 ? ended(c, FASTP2P_EUNREACH, opq_error(c->q)) : 0;
+    return opq_step(c->q) ? ended(c, FASTP2P_EUNREACH, opq_error(c->q)) : 0;
 }
 uint64_t fp_conn_deadline(fp_conn *c, uint64_t now) {
     if (c->ended)

@@ -299,7 +299,7 @@ def sessions(b):
     fresh()
     b.gateway.edit = without_direct
     print(f"PASS punched: {b.call(alpha)[0]} ms", flush=True)
-    if "punch udppunch" not in b.log(alpha):
+    if "punch udp:" not in b.log(alpha):
         raise SystemExit("FAIL it was not punched")
 
     # The open port turns out to be closed: the same socket goes on punching.
@@ -412,7 +412,7 @@ def sessions(b):
         fresh()
         b.gateway.versions = by
         refused(advice, "sessions of another version: " + advice)
-        if "punch udppunch" in b.log(bravo):
+        if "punch udp:" in b.log(bravo):
             raise SystemExit("FAIL a request of another version was accepted")
 
 
