@@ -1,4 +1,5 @@
 #include "relay.h"
+#include "relay_udp.h"
 #include "secure.h"
 #include "wire.h"
 #include <openssl/crypto.h>
@@ -19,7 +20,7 @@
 #define UNUSED_TIME (30 * SECOND)
 #define BURST 128
 enum { NUMBER = 4, CHALLENGE = 36, PROOF = 4 + 64 + 4 + FP_PERMIT_SIZE, CONTROL = 4 + 1 + 4 };
-enum { OPEN = 1, CLOSE = 2, PRESENT = 3, ABSENT = 4, REFUSED = 5 };
+enum { OPEN = 1, CLOSE = 2, PRESENT = 3, ABSENT = 4, REFUSED = 5, ENTRY = 6, STOP = 7 };
 /* Heartbeats are smaller than any QUIC packet and overtake those: a queue that
  * is always full must not look like a path that is dead. */
 #define HEARTBEAT 28
@@ -57,6 +58,7 @@ typedef struct site {
     bool sending_first;
     size_t used;
     uint8_t rx[NUMBER + FP_RELAY_PACKET];
+    fp_relay_udp udp; /* carries the packets while it is up */
 } site;
 struct fp_channel {
     fp_channel *next;
@@ -74,6 +76,7 @@ struct fp_relays {
     EVP_PKEY *key;
     char *ca;
     site *sites;
+    uint64_t now; /* of this step */
 };
 
 /* ---- queues ---- */
@@ -103,6 +106,7 @@ static void drop(site *s) {
         curl_easy_cleanup(s->ws);
         s->ws = NULL;
     }
+    fp_relay_udp_close(&s->udp);
     s->fd = CURL_SOCKET_BAD;
     s->state = DOWN;
     s->first_at = s->first_count = s->packet_at = s->packet_count = 0;
@@ -196,6 +200,34 @@ static fp_channel *by_number(const site *s, uint32_t number) {
         c = c->next;
     return c;
 }
+static void deliver(void *user, uint32_t number, const uint8_t *packet, size_t size, uint64_t now) {
+    fp_channel *c = by_number(user, number); /* or it was closed a moment ago */
+    if (c && c->state == FP_CHANNEL_PRESENT)
+        c->receive(c->user, packet, size, now);
+}
+/* The site takes UDP too: port, size of the address, address, flow, key. */
+static bool entry(site *s, const uint8_t *data, size_t size) {
+    op_addr to = {0};
+    if (size < 3 || size != 3u + data[2] + FP_RELAY_UDP_ID + FP_RELAY_UDP_KEY || !op_u16(data))
+        return false;
+    const uint8_t *at = data + 3, *id = at + data[2];
+    if (data[2] == 4) {
+        to.len = sizeof(to.u.in);
+        to.u.in.sin_family = AF_INET;
+        memcpy(&to.u.in.sin_addr, at, 4);
+    } else if (data[2] == 16) {
+        to.len = sizeof(to.u.in6);
+        to.u.in6.sin6_family = AF_INET6;
+        memcpy(&to.u.in6.sin6_addr, at, 16);
+    } else if (data[2]) {
+        return false;
+    } else if (op_addr_peername((op_socket)s->fd, &to)) {
+        return true; /* WSS will do */
+    }
+    op_addr_set_port(&to, op_u16(data));
+    fp_relay_udp_set(&s->udp, &to, id, id + FP_RELAY_UDP_ID);
+    return true;
+}
 static bool message(site *s, const uint8_t *data, size_t size, uint64_t now) {
     if (s->state == GREETING)
         return size == CHALLENGE && !memcmp(data, "FPC1", 4) && greet(s, data, now);
@@ -203,14 +235,14 @@ static bool message(site *s, const uint8_t *data, size_t size, uint64_t now) {
         return false;
     uint32_t number = op_u32(data);
     if (number) {
-        fp_channel *c = by_number(s, number); /* or it was closed a moment ago */
-        if (c && c->state == FP_CHANNEL_PRESENT)
-            c->receive(c->user, data + NUMBER, size - NUMBER, now);
+        deliver(s, number, data + NUMBER, size - NUMBER, now);
         return true;
     }
     if (size < CONTROL)
         return false;
     number = op_u32(data + 5);
+    if (data[4] == ENTRY)
+        return entry(s, data + CONTROL, size - CONTROL);
     fp_channel *c = by_number(s, number);
     if (number == s->vouched) {
         s->vouched = 0;
@@ -346,7 +378,13 @@ static void service(site *s, uint64_t now) {
     }
     if (s->state != UP)
         return;
-    if (s->pinged && now - s->pinged >= PONG_TIME)
+    fp_relay_udp_service(&s->udp, now, deliver, s);
+    if (s->udp.left && control(s, STOP, s->udp.seq, NULL))
+        s->udp.left = false;
+    /* What silences UDP may have silenced this connection too. */
+    if (fp_relay_udp_doubted(&s->udp, now) && !s->pinged && now - s->heard >= SECOND / 2 && !ask(s, now))
+        failed(s, false, now);
+    else if (s->pinged && now - s->pinged >= PONG_TIME)
         failed(s, true, now);
     else if (!s->pinged && now >= ask_at(s) && !ask(s, now))
         failed(s, false, now);
@@ -409,6 +447,8 @@ bool fp_relays_done(fp_relays *r, const CURLMsg *m, uint64_t now) {
     return false;
 }
 void fp_relays_receive(fp_relays *r, uint64_t now) {
+    if (r)
+        r->now = now;
     for (site **at = r ? &r->sites : NULL; at && *at;) {
         site *s = *at;
         service(s, now);
@@ -426,9 +466,11 @@ void fp_relays_send(fp_relays *r, uint64_t now) {
             failed(s, false, now);
 }
 void fp_relays_check(fp_relays *r, uint64_t now) {
-    for (site *s = r ? r->sites : NULL; s; s = s->next)
+    for (site *s = r ? r->sites : NULL; s; s = s->next) {
+        fp_relay_udp_check(&s->udp, now);
         if (s->state == UP && !s->pinged && now - s->heard >= SECOND / 2 && !ask(s, now))
             failed(s, false, now);
+    }
 }
 uint64_t fp_relays_deadline(const fp_relays *r, uint64_t now) {
     uint64_t at = UINT64_MAX;
@@ -445,19 +487,24 @@ uint64_t fp_relays_deadline(const fp_relays *r, uint64_t now) {
             SOONER(s->unused + UNUSED_TIME);
         if (s->deadline)
             SOONER(s->deadline);
-        if (s->state == UP)
+        if (s->state == UP) {
             SOONER(s->pinged ? s->pinged + PONG_TIME : ask_at(s));
+            SOONER(fp_relay_udp_deadline(&s->udp));
+        }
     }
 #undef SOONER
     return at;
 }
 unsigned fp_relays_waits(const fp_relays *r, struct curl_waitfd *out, unsigned capacity) {
     unsigned count = 0;
-    for (const site *s = r ? r->sites : NULL; s && count < capacity; s = s->next)
+    for (const site *s = r ? r->sites : NULL; s && count < capacity; s = s->next) {
         if (s->fd != CURL_SOCKET_BAD)
             out[count++] = (struct curl_waitfd){
                 .fd = s->fd,
                 .events = (short)(CURL_WAIT_POLLIN | (s->first_count || s->packet_count ? CURL_WAIT_POLLOUT : 0))};
+        if (count < capacity && fp_relay_udp_wait(&s->udp, &out[count]))
+            ++count;
+    }
     return count;
 }
 
@@ -527,6 +574,8 @@ int fp_channel_send(fp_channel *c, const uint8_t *packet, size_t size) {
         return 2;
     if (!size || c->state != FP_CHANNEL_PRESENT)
         return 0;
+    if (s->udp.up && size <= FP_RELAY_UDP_PACKET)
+        return fp_relay_udp_send(&s->udp, c->number, packet, size, s->owner->now);
     if (size <= HEARTBEAT) {
         if (!(b = first_new(s, (uint16_t)(NUMBER + size))))
             return 0;

@@ -465,11 +465,13 @@ def relay(first):
     class Case:
         """Two engines whose direct paths can be closed, and relay sites."""
 
-        def __init__(self, number, sites=1, direct=False, env=None):
+        def __init__(self, number, sites=1, direct=False, env=None, udp=True, loses=0):
             self.d = first.d / str(number)
             self.d.mkdir()
             b = self.b = Bench(first.program, first.openssl, self.d)
-            self.sites = [Site(b.key, b.cert) for _ in range(sites)]
+            self.sites = [Site(b.key, b.cert, udp=udp) for _ in range(sites)]
+            for site in self.sites:
+                site.loses = loses
             b.gateway.sites = self.sites
             self.between = Between(b)
             self.between.direct = direct
@@ -503,7 +505,15 @@ def relay(first):
             found = re.search(r"kept (\d+) of \1, longest gap (\d+) ms", self.out())
             check(found, "it did not go on")
             check(int(found[2]) <= limit, f"it stood still for {found[2]} ms")
+            check(not any(s.wrong for s in self.sites), "a wrong packet")
             return int(found[2])
+
+        def over_udp(self, seconds, more=50):
+            """Both legs use UDP, and packets pass."""
+            site = self.sites[0]
+            before = site.over_udp
+            self.b.until("UDP", lambda: site.over_udp >= before + more and
+                         sum(bool(c.bound) for c in site.flows.values()) == 2, seconds)
 
         def refused(self, seconds):
             self.b.say(alpha)
@@ -545,7 +555,8 @@ def relay(first):
     def direct_later(c):
         c.keep()
         c.path("site", 1)
-        time.sleep(5)
+        c.over_udp(3)
+        time.sleep(3)
         c.between.direct = True
         c.path("direct", 25)
         return c.kept(500)
@@ -607,6 +618,52 @@ def relay(first):
         check(c.sites[0].forwarded == passed, "it still forwarded")
         return 0
 
+    def without_udp(c):
+        c.keep()
+        time.sleep(5)
+        check(not c.sites[0].over_udp, "it used UDP")
+        return c.kept(300)
+
+    def udp_stops(c):
+        """WSS takes over, and UDP again when it works."""
+        c.keep()
+        c.over_udp(3)
+        time.sleep(1)
+        c.sites[0].loses = 1
+        c.b.until("the change to WSS", lambda: c.sites[0].stops == 2, 5)
+        time.sleep(1)
+        c.sites[0].loses = 0
+        c.over_udp(14)
+        check(c.paths() == ["site"] and c.sites[0].signed_in == 2, "it began again")
+        return c.kept(1800)
+
+    def one_way(c):
+        """What the site sends still arrives."""
+        c.keep()
+        c.over_udp(3)
+        time.sleep(1)
+        c.sites[0].loses_up = 1
+        c.b.until("the change to WSS", lambda: c.sites[0].stops == 2, 5)
+        return c.kept(1800)
+
+    def other_address(c):
+        c.keep()
+        c.over_udp(3)
+        time.sleep(1)
+        c.sites[0].forget_addresses()
+        c.over_udp(3)
+        check(not c.sites[0].stops, "it gave up")
+        return c.kept(1000)
+
+    def lossy_udp(c):
+        c.keep()
+        c.over_udp(3)
+        c.sites[0].loses = .4
+        c.b.until("the change to WSS", lambda: c.sites[0].stops == 2, 25)
+        time.sleep(3)
+        check(c.paths() == ["site"], "it lost the relay")
+        return c.kept(3000)
+
     def not_permitted(c):
         c.b.gateway.permits = False
         c.start()
@@ -617,7 +674,7 @@ def relay(first):
     def not_wanted(c):
         c.start()
         c.b.say(alpha, "direct")
-        c.refused(15)
+        c.refused(15)  # it stays for a while
         check(not c.sites[0].forwarded, "it used the site")
         return 0
 
@@ -646,6 +703,12 @@ def relay(first):
         "permits are renewed": (renewed, {}),
         "the gateway is away for a while": (gateway_away, {}),
         "permits are not renewed": (revoked, {}),
+        "the site has no UDP": (without_udp, {"udp": False}),
+        "UDP to the site is blocked": (without_udp, {"loses": 1}),
+        "UDP to the site stops for a while": (udp_stops, {}),
+        "UDP reaches only us": (one_way, {}),
+        "the site sees another address": (other_address, {}),
+        "UDP to the site loses a lot": (lossy_udp, {}),
         "not permitted": (not_permitted, short),
         "the session wants no relay": (not_wanted, short),
         "wrong permits": (forged, short),

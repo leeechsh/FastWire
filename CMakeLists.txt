@@ -92,7 +92,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/conn.c
+  core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/relay_udp.c src/conn.c
   src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)

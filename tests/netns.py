@@ -83,8 +83,8 @@ class World:
             for chain in ("FORWARD", "INPUT"):
                 self.at("hub", f"iptables -w 10 -D {chain} 1")
 
-    def udp(self, passes):
-        for chain in ("FORWARD", "INPUT"):
+    def udp(self, passes, chains=("FORWARD", "INPUT")):
+        for chain in chains:
             self.at("hub", f"iptables -w 10 -{'D' if passes else 'I'} {chain} -p udp -j DROP")
 
     def udp_stops(self):
@@ -123,6 +123,10 @@ RELAYED = {
     "UDP stops for a while": (World.udp_stops_for_a_while, 3, "direct site direct"),
     "UDP never works": (lambda w: None, 1, "site"),
     "UDP never works and alpha moves": (World.move, 9, "site"),
+    "UDP reaches only the site": (lambda w: time.sleep(3), 1, "site"),
+    "UDP reaches only the site, then nothing": (World.udp_stops, 2, "site"),
+    "UDP reaches only the site and alpha moves": (World.move, 9, "site"),
+    "UDP reaches only the site and bravo gets another address": (World.new_public_address, 9, "site"),
 }
 CASES.update(RELAYED)
 
@@ -143,17 +147,25 @@ def inside(program, owner, number):
                 env["FASTPEER_SITE_CA"] = str(b.cert)
             if "never" in name:
                 world.udp(False)
+            if "only the site" in name:
+                world.udp(False, ["FORWARD"])
 
             def act():
                 if RELAYED.get(name, ("", 0, ""))[2].startswith("direct"):
                     b.until("a direct path", lambda: "path direct" in b.out(NAMES[0]), 15)
                     time.sleep(1)
+                if "only the site" in name:
+                    site = b.gateway.sites[0]
+                    b.until("UDP to the site", lambda: site.over_udp > 50, 10)
                 happen(world)
+                if "only the site and" in name:
+                    before = site.over_udp
+                    b.until("UDP to the site again", lambda: site.over_udp > before + 50, 15)
             took = ride_out(b, act, limit, env=env, breaks=name not in RELAYED or "moves" in name)
             paths = re.findall(r"^path (\w+)", b.out(NAMES[0]), re.M)
             if name in RELAYED and " ".join(paths[paths[0] != RELAYED[name][2].split()[0]:]) != RELAYED[name][2]:
                 raise SystemExit(f"FAIL it took the paths {paths}")
-            if "never" in name:
+            if RELAYED.get(name, ("", 0, ""))[2] == "site":
                 took = f"open after {re.search(r'open after (.*) ms', b.out(NAMES[0]))[1]}, longest gap {took}"
             elif any("punch udppunch" not in b.log(n) for n in NAMES):
                 raise SystemExit("FAIL the NATs were not punched")
