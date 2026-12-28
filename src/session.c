@@ -1366,7 +1366,7 @@ bool fp_hub_waits(fp_session_hub *h, const char *peer) {
         waits = !strcmp(name, peer);
     return waits;
 }
-bool fp_hub_relay(fp_session_hub *h, const char *peer) {
+int fp_hub_relay(fp_session_hub *h, const char *peer) {
     bool waits = false, allows = false, open = false;
     lock(&h->lock);
     for (session *s = h->sessions; s; s = s->next) {
@@ -1377,7 +1377,7 @@ bool fp_hub_relay(fp_session_hub *h, const char *peer) {
         open |= s->direct_only && s->link;
     }
     unlock(&h->lock);
-    return !open && (allows || !waits);
+    return open ? 0 : allows ? 1 : waits ? 0 : -1;
 }
 void fp_hub_fail(fp_session_hub *h, const char *peer, int code, const char *reason) {
     lock(&h->lock);

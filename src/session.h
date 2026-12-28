@@ -31,9 +31,10 @@ void fp_hub_dispatch(fp_session_hub *);
 bool fp_hub_wanted(fp_session_hub *, unsigned *cursor, char peer[32]);
 /* Whether a session waits for a link to this peer. */
 bool fp_hub_waits(fp_session_hub *, const char *peer);
-/* Whether sessions with this peer may go over a relay. One that must not and is
- * open decides for all. One that waits does so only if it is alone. */
-bool fp_hub_relay(fp_session_hub *, const char *peer);
+/* Whether sessions with this peer may go over a relay: 1 or 0, or -1 without a
+ * session. One that must not and is open decides for all. One that waits does so
+ * only if it is alone. */
+int fp_hub_relay(fp_session_hub *, const char *peer);
 void fp_hub_fail(fp_session_hub *, const char *peer, int code, const char *reason);
 
 /* The gateway says that this peer has this key. Sessions that wait for it but

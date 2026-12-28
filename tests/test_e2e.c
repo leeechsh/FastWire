@@ -132,8 +132,11 @@ static fastp2p_session *open_session(const char *peer) {
             break;
         if (info.state == FASTP2P_SESSION_CLOSED) {
             printf("%s session: %d %s\n", refused ? "refused" : "FAILED", info.close_code, info.close_reason);
-            if (!refused)
+            if (!refused) {
+                fflush(stdout);
+                pause_ms(direct ? 2000 : 0); /* does it use a relay now? */
                 exit(1);
+            }
             fastp2p_session_release(s);
             return NULL;
         }

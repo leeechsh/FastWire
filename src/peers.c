@@ -46,6 +46,7 @@ typedef struct peer {
         bool initiator, agreed, used; /* used: it has made one */
     } meeting;
     uint64_t until; /* kept that long without a connection or attempt */
+    uint64_t direct_only; /* the meeting for which our sessions wanted no relay */
     relay relays[FP_PEER_SITES];
     unsigned relay_count;
     uint64_t permitted, renew_at, renewed_at;
@@ -581,8 +582,14 @@ void fp_peers_permit(fp_peers *p, const char *name, const fp_peers_site *sites, 
     e->renewed_at = now;
 }
 /* Whether relays are of use. */
-static bool relays_wanted(const fp_peers *p, const peer *e, uint64_t now) {
-    return e->relay_count && (live(e, now) || e->attempts || now < e->until) && fp_hub_relay(p->o.hub, e->name);
+static bool relays_wanted(const fp_peers *p, peer *e, uint64_t now) {
+    if (!e->relay_count || !(live(e, now) || e->attempts || now < e->until))
+        return false;
+    int allowed = fp_hub_relay(p->o.hub, e->name);
+    if (allowed >= 0)
+        e->direct_only = allowed ? 0 : e->meeting.id;
+    /* What is left of the meeting when such a session has given up is no use to anybody. */
+    return allowed && !(allowed < 0 && e->direct_only && e->direct_only == e->meeting.id);
 }
 bool fp_peers_next_permit(fp_peers *p, unsigned *cursor, char name[32], uint64_t now) {
     unsigned i = 0;
