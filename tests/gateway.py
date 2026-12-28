@@ -31,10 +31,10 @@ def node_id(name):
     return crc ^ ((1 << 64) - 1)
 
 
-def certificate(directory, openssl="openssl"):
+def certificate(directory, openssl="openssl", host="127.0.0.1"):
     key, cert = directory / "key.pem", directory / "ca.pem"
     subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-subj", "/CN=" + host, "-addext", "subjectAltName=IP:" + host,
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
     return key, cert
 
@@ -42,6 +42,7 @@ def certificate(directory, openssl="openssl"):
 class Client:
     def __init__(self, name, stream, sock):
         self.name, self.stream, self.sock = name, stream, sock
+        self.address = sock.getpeername()[0]
         self.report, self.lock = {}, threading.Lock()
 
     def frames(self):
@@ -90,13 +91,13 @@ class Client:
 class Probes:
     """Tell a client the address its packet came from, as a NAT would show it."""
 
-    def __init__(self):
+    def __init__(self, host="127.0.0.1"):
         for port in PROBE_UDP:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.bind(("127.0.0.1", port))
+            s.bind((host, port))
             threading.Thread(target=self.udp, args=(s,), daemon=True).start()
         for port in PROBE_TCP:
-            s = socket.create_server(("127.0.0.1", port))
+            s = socket.create_server((host, port))
             threading.Thread(target=self.tcp, args=(s,), daemon=True).start()
 
     @staticmethod
@@ -124,17 +125,17 @@ class Probes:
 
 
 class Gateway:
-    """Answers on 127.0.0.1 until stop(). `online` holds the signed-in clients.
+    """Answers on `host` until stop(). `online` holds the signed-in clients.
 
     edit(sub, body) may change a punch message, like a peer or a network that
     differs from this computer. None drops it."""
 
-    def __init__(self, key, cert, token, port=0):
+    def __init__(self, key, cert, token, port=0, host="127.0.0.1"):
         self.token, self.online, self.signed_in = token, {}, 0
         self.edit = lambda sub, body: body
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
-        self.listener = socket.create_server(("127.0.0.1", port))
+        self.listener = socket.create_server((host, port))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -210,8 +211,9 @@ class Gateway:
         elif (main, sub) == (7, 0):
             peer = json.loads(body)["peerNode"]
             if peer in self.online:
-                client.send(7, 1, {"peerNode": peer, "families": 1, "hasIPv4": 1, "IPv4": "127.0.0.1",
-                                   "lanIP": "127.0.0.1", "online": 1})
+                address = self.online[peer].address
+                client.send(7, 1, {"peerNode": peer, "families": 1, "hasIPv4": 1, "IPv4": address,
+                                   **({"lanIP": address} if address == "127.0.0.1" else {}), "online": 1})
             else:
                 client.send(3, 0, {"error": 1, "detail": "peer offline", "peer": peer})
         elif main == 3 and sub in ROUTED:

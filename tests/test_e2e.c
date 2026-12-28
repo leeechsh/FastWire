@@ -3,15 +3,18 @@
  *   test-e2e CONFIG CA_FILE              run the forwards in CONFIG
  *   test-e2e CONFIG CA_FILE answer      and echo what a session sends
  *   test-e2e CONFIG CA_FILE call PEER   do that too, and for every line on
- *                                       stdin send data through a session */
+ *                                       stdin send data through a session.
+ *                                       "keep" does so until the next line */
 #include "fastp2p_service.h"
 #include "fastp2p_session.h"
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define SERVICE "fastwire.test"
 #define CHECK(x) do { \
@@ -95,12 +98,20 @@ static void *send_stream(void *s) {
     }
     return NULL;
 }
-static void call(const char *peer) {
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static void pause_ms(long ms) {
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000};
+    nanosleep(&t, NULL);
+}
+static fastp2p_session *open_session(const char *peer) {
     fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = peer, .service = SERVICE,
                                  .flags = FASTP2P_CONNECT_REQUIRE_KEY, .timeout_ms = WAIT};
     fastp2p_session *s;
-    struct timespec from, to;
-    clock_gettime(CLOCK_MONOTONIC, &from);
+    long from = now_ms();
     CHECK(fastp2p_session_connect(client, &o, &s));
     open_channels(s);
     fastp2p_session_info info = {.struct_size = sizeof(info)};
@@ -112,15 +123,74 @@ static void call(const char *peer) {
             printf("FAILED session: %d %s\n", info.close_code, info.close_reason);
             exit(1);
         }
-        struct timespec ts = {0, 1000000};
-        nanosleep(&ts, NULL);
+        pause_ms(1);
     }
-    clock_gettime(CLOCK_MONOTONIC, &to);
-    printf("open after %ld ms\n", (long)((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000));
+    printf("open after %ld ms\n", now_ms() - from);
     if (info.key_status != FASTP2P_KEY_PROVEN || strlen(info.pairing_code) != 6) {
         puts("FAILED the peer did not prove its key");
         exit(1);
     }
+    return s;
+}
+/* Numbers go out in a stream all the time and must come back, each once and
+ * in order, whatever happens to the network. */
+static void keep(const char *peer) {
+    fastp2p_session *s = open_session(peer);
+    fastp2p_session_state state = FASTP2P_SESSION_OPEN;
+    uint64_t sent = 0, received = 0;
+    long begun = now_ms(), last = begun, gap = 0, stop = 0;
+    size_t have = 0;
+    uint8_t in[8];
+    puts("keeping");
+    while (!stop || (received < sent && now_ms() < stop + 5000)) {
+        fastp2p_session_info info = {.struct_size = sizeof(info)};
+        CHECK(fastp2p_session_get_info(s, &info));
+        if (info.state != state) {
+            state = info.state;
+            printf("%s after %ld ms\n", state == FASTP2P_SESSION_OPEN ? "recovered" :
+                   state == FASTP2P_SESSION_RECOVERING ? "recovering" : "closed", now_ms() - last);
+        }
+        if (state == FASTP2P_SESSION_CLOSED) {
+            printf("closed with %d\n", info.close_code);
+            fastp2p_session_release(s);
+            return;
+        }
+        size_t n = 0;
+        if (!stop && !fastp2p_stream_write(s, STREAM, &sent, sizeof(sent), &n, 0)) {
+            if (n != sizeof(sent)) {
+                puts("FAILED half a number was taken");
+                exit(1);
+            }
+            ++sent;
+        }
+        while (!fastp2p_stream_read(s, STREAM, in + have, sizeof(in) - have, &n, 0) && n) {
+            uint64_t value;
+            if ((have += n) < sizeof(in))
+                continue;
+            have = 0;
+            memcpy(&value, in, sizeof(value));
+            if (value != received++) {
+                puts("FAILED stream data");
+                exit(1);
+            }
+            gap = now_ms() - last > gap ? now_ms() - last : gap;
+            last = now_ms();
+        }
+        struct pollfd p = {STDIN_FILENO, POLLIN, 0};
+        char c;
+        if (!stop && poll(&p, 1, 10) > 0 && read(STDIN_FILENO, &c, 1) >= 0)
+            stop = now_ms();
+        else if (stop)
+            pause_ms(10);
+    }
+    printf("kept %llu of %llu, longest gap %ld ms\n", (unsigned long long)received, (unsigned long long)sent, gap);
+    if (received != sent)
+        puts("FAILED numbers are missing");
+    CHECK(fastp2p_session_close(s, 0, "done", 1000));
+    fastp2p_session_release(s);
+}
+static void call(const char *peer) {
+    fastp2p_session *s = open_session(peer);
     pthread_t thread;
     pthread_create(&thread, NULL, send_stream, s);
     static uint8_t data[65536];
@@ -154,6 +224,7 @@ static void call(const char *peer) {
 int main(int argc, char **argv) {
     static char config[65536];
     setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stdin, NULL, _IONBF, 0);
     signal(SIGTERM, stop);
     signal(SIGPIPE, SIG_IGN);
     FILE *f = argc >= 3 ? fopen(argv[1], "rb") : NULL;
@@ -176,7 +247,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 5 && !strcmp(argv[3], "call"))
         for (char line[8]; fgets(line, sizeof(line), stdin);)
-            call(argv[4]);
+            strcmp(line, "keep\n") ? call(argv[4]) : keep(argv[4]);
     pthread_join(thread, NULL);
     return 0;
 }

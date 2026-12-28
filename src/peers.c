@@ -362,6 +362,24 @@ void fp_peers_free(fp_peers *p) {
 bool fp_peers_connected(const fp_peers *p, const char *name, uint64_t now) {
     return p && live(peer_find(p, name), now);
 }
+bool fp_peers_cut(const fp_peers *p, uint64_t now) {
+    for (const peer *e = p ? p->peers : NULL; e; e = e->next)
+        if (live(e, now) && fp_conn_get(e->conn, now).suspect)
+            return true;
+    return false;
+}
+static bool seeks(const peer *e, uint64_t now) { return live(e, now) && fp_conn_get(e->conn, now).seek; }
+bool fp_peers_seeks(const fp_peers *p, const char *name, uint64_t now) { return p && seeks(peer_find(p, name), now); }
+bool fp_peers_next_seek(const fp_peers *p, unsigned *cursor, char name[32], uint64_t now) {
+    unsigned i = 0;
+    for (const peer *e = p ? p->peers : NULL; e; e = e->next)
+        if (i++ >= *cursor && seeks(e, now)) {
+            *cursor = i;
+            strcpy(name, e->name);
+            return true;
+        }
+    return false;
+}
 bool fp_peers_packet(fp_peers *p, int family, const op_addr *from, const uint8_t *data, size_t size, uint64_t now) {
     if (!p || size < FP_CONN_HEAD || (data[0] & 0xf8) != 0x20 || data[1] != 1 || !(data[2] & 0x80))
         return false;

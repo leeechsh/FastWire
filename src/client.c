@@ -586,6 +586,7 @@ typedef struct {
     /* A punch for sessions. It makes no tunnel: what it finds goes to peers.c. */
     fp_attempt *attempt;
     uint32_t way, side_way; /* the punched address, and the private one */
+    uint64_t asked_at;      /* when the request for it left */
     uint64_t cgn_sidecar_due_at;
     uint64_t cgn_udp_next_tx_at;
     uint64_t spray_next_subburst_ns;
@@ -860,6 +861,7 @@ struct fastp2p_client {
         int wake[2];
     } mobile;
     uint64_t token, node_id, reconnect_at, last_rx, heartbeat_at, heartbeat_sent;
+    uint64_t gateway_check_at; /* waiting since then for a sign of life */
     int64_t clock_delta;
     struct {
         char peer[32];
@@ -11609,6 +11611,8 @@ static uint16_t ipv6_udp_listener_port(const fastp2p_client *c, const tunnel *t)
 /* Marks a punch for sessions. The request carries the secret, because the
  * proof at the end of the punch needs it before anything else can pass. */
 #define LINK_VERSION 1
+#define LINK_REPLY (4 * NS) /* long enough while a session is cut off */
+#define LINK_CROSSING NS /* two requests on their way for longer did not cross */
 static void publish_link(const tunnel *t, json_object *j) {
     if (!t->attempt)
         return;
@@ -11746,6 +11750,7 @@ static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
             emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, sent);
         }
         t->state = T_REPLY;
+        t->asked_at = cur_now;
         node_event(c, t, 0, FP_NR_SIGNAL, NULL);
         if (t->node_grant)
             t->node_fast_at = cur_now + 3500 * MS;
@@ -19789,7 +19794,15 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                     if (!ex->initiator || !c->node_id || !sender || c->node_id == sender)
                         continue;
                     /* Two punches for one connection would make two of them, so
-                     * for sessions the rule holds until one has succeeded. */
+                     * for sessions the rule holds until one has succeeded. But
+                     * a peer that got our request would not ask as well. If it
+                     * had the time, ours was lost or the peer has given it up,
+                     * for example because its network changed. */
+                    if (link && ex->state != T_PROBE && ex->state != T_UDP_SAMPLE &&
+                        (ex->state != T_REPLY || mono() - ex->asked_at >= LINK_CROSSING)) {
+                        release_superseded_tunnel_preserve_app(c, k, 0);
+                        continue;
+                    }
                     if (!link && ex->state != T_PROBE && ex->state != T_TCP_SAMPLE &&
                         ex->state != T_UDP_SAMPLE && ex->state != T_REPLY)
                         continue;
@@ -28099,8 +28112,39 @@ static void link_found(fastp2p_client *c, int ti, uint64_t now) {
             c->apps[i] = (app){.fd = -1, .tunnel_index = -1};
     close_tunnel(c, ti, NULL);
 }
-/* One rule per peer that sessions wait for, until there is a connection. The
- * ordinary rule scheduler does the punching and the retries. */
+/* The rule that punches for the sessions with this peer. NULL: no room. */
+static app *session_rule(fastp2p_client *c, const char *peer) {
+    app *empty = NULL;
+    for (int i = 0; i < NA; ++i) {
+        app *a = &c->apps[i];
+        if (a->used && a->engine && !strcmp(a->peer, peer))
+            return a;
+        if (!a->used && !empty)
+            empty = a;
+    }
+    if (empty) {
+        *empty = (app){.used = 1, .local = 1, .engine = 1, .no_relay = 1, .fd = -1, .tunnel_index = -1,
+                       .transport = FASTP2P_TRANSPORT_QUIC, .id = random_id()};
+        strcpy(empty->name, "session");
+        strcpy(empty->peer, peer);
+    }
+    return empty;
+}
+/* Rules pace their attempts for weeks of operation. A session that lost its
+ * path has seconds. */
+static void hurry(fastp2p_client *c, app *a, uint64_t now) {
+    if (a->tunnel_index < 0) {
+        if (a->retry > now + NS)
+            a->retry = now + NS;
+        return;
+    }
+    tunnel *t = &c->tunnels[a->tunnel_index];
+    if (t->state == T_REPLY && t->deadline > now + LINK_REPLY)
+        t->deadline = now + LINK_REPLY;
+}
+/* One rule per peer that sessions wait for, until there is a connection, and
+ * again while it has lost all its paths. The ordinary rule scheduler does the
+ * punching and the retries. */
 static void tick_sessions(fastp2p_client *c, uint64_t now) {
     char peer[32];
     fp_hub_service(c->hub, now);
@@ -28108,17 +28152,27 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
         app *a = &c->apps[i];
         if (!a->used || !a->engine)
             continue;
-        bool connected = fp_peers_connected(c->peers, a->peer, now);
-        if (!connected && fp_hub_waits(c->hub, a->peer))
+        if (fp_peers_connected(c->peers, a->peer, now)) {
+            /* A punch that began for this connection may finish: it adds a path. */
+            const tunnel *t = a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
+            if (!fp_peers_seeks(c->peers, a->peer, now) && !(t && t->attempt && fp_attempt_connection(t->attempt)))
+                release_engine_rule(c, a);
+            continue;
+        }
+        if (fp_hub_waits(c->hub, a->peer))
             a->engine_idle = 0;
         else if (!a->engine_idle)
             a->engine_idle = now;
         /* The application may ask again at once. */
-        if (connected || (a->engine_idle && now - a->engine_idle >= 30 * NS))
+        if (a->engine_idle && now - a->engine_idle >= 30 * NS)
             release_engine_rule(c, a);
     }
+    for (unsigned cursor = 0; fp_peers_next_seek(c->peers, &cursor, peer, now);) {
+        app *a = session_rule(c, peer);
+        if (a)
+            hurry(c, a, now);
+    }
     for (unsigned cursor = 0; fp_hub_wanted(c->hub, &cursor, peer);) {
-        app *a = NULL, *empty = NULL;
         if (!valid_node(peer) || !strcmp(peer, c->node)) {
             fp_hub_fail(c->hub, peer, FASTP2P_EINVAL, "invalid peer node");
             cursor = 0;
@@ -28126,22 +28180,10 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
         }
         if (fp_peers_connected(c->peers, peer, now))
             continue;
-        for (int i = 0; i < NA; ++i) {
-            if (!c->apps[i].used) {
-                empty = empty ? empty : &c->apps[i];
-            } else if (c->apps[i].engine && !strcmp(c->apps[i].peer, peer)) {
-                a = &c->apps[i];
-                break;
-            }
-        }
-        if (!a && !empty) {
+        app *a = session_rule(c, peer);
+        if (!a) {
             fp_hub_fail(c->hub, peer, FASTP2P_ELIMIT, "too many rules");
             cursor = 0;
-        } else if (!a) {
-            *empty = (app){.used = 1, .local = 1, .engine = 1, .no_relay = 1, .fd = -1, .tunnel_index = -1,
-                           .transport = FASTP2P_TRANSPORT_QUIC, .id = random_id()};
-            strcpy(empty->name, "session");
-            strcpy(empty->peer, peer);
         } else if (a->tunnel_index < 0 && a->peer_absent_streak) {
             a->peer_absent_streak = 0;
             a->retry = 0;
@@ -32165,6 +32207,36 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
     if (*observed)
         snprintf(c->path_public, sizeof(c->path_public), "%s", observed);
 }
+/* A lost path often means a lost network, and a new path needs the gateway.
+ * Waiting for the ordinary heartbeat would take longer than sessions last. */
+static void check_gateway(fastp2p_client *c, uint64_t now) {
+    if (!fp_peers_cut(c->peers, now)) {
+        c->gateway_check_at = 0;
+        return;
+    }
+    if (!c->ws) {
+        c->gateway_check_at = 0;
+        if (c->reconnect_at > now + NS)
+            c->reconnect_at = now + NS;
+        return;
+    }
+    bool live = c->ws_connected && c->login_ok && c->report_ok;
+    if (c->gateway_check_at && live && c->last_rx >= c->gateway_check_at) {
+        if (now - c->gateway_check_at < 3 * NS)
+            return;
+        c->gateway_check_at = 0; /* ask again */
+    }
+    if (!c->gateway_check_at) {
+        c->gateway_check_at = now;
+        if (live)
+            send_heartbeat(c);
+    } else if (now - c->gateway_check_at >= (live ? 3 : 5) * NS) {
+        emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, "the gateway does not answer either; connecting again");
+        c->gateway_check_at = 0;
+        c->gateway_retry_ms = 1;
+        close_gateway(c);
+    }
+}
 static void tick_nat(fastp2p_client *c, uint64_t now) {
     for (int family = 0; family < OP_FAM_COUNT; ++family) {
         int was_running = c->nat[family].fd >= 0;
@@ -35450,6 +35522,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             c->ws_tcp_at = now;
     }
 #endif
+    check_gateway(c, now);
     if (c->ws && c->ws_connected && c->login_ok && now - c->heartbeat_at >= 15 * NS)
         send_heartbeat(c);
     if (c->ws && c->ws_connected && c->login_ok && now - c->last_rx > 45 * NS)

@@ -29,6 +29,14 @@ void fp_peers_end(fp_peers *, int code, const char *reason, uint64_t now);
 /* Whether there is a connection, also one that is being set up or restored. */
 bool fp_peers_connected(const fp_peers *, const char *peer, uint64_t now);
 
+/* No path to a peer answers, though sessions use it: the gateway may be cut
+ * off as well. */
+bool fp_peers_cut(const fp_peers *, uint64_t now);
+/* Such a connection has not come back by itself and needs a punch. */
+bool fp_peers_seeks(const fp_peers *, const char *peer, uint64_t now);
+/* All of these peers. cursor starts at 0. */
+bool fp_peers_next_seek(const fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
+
 /* secret is new for each punch, and only the two ends and the gateway know
  * it. The initiator becomes the client of a new connection. NULL: a punch with
  * this id exists, or no memory. */
