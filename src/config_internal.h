@@ -21,7 +21,6 @@ void fp_client_sdwan_disable(fastp2p_client *client);
 void fp_client_set_account(fastp2p_client *client, int enabled);
 void fp_client_validation_mode(fastp2p_client *client);
 void fp_client_mark_profile_rules(fastp2p_client *client);
-void fp_client_set_rule_prefer_ipv4(fastp2p_client *client, uint64_t id, int prefer_ipv4);
 int fp_config_create_validation_client(const char *json, const char *token_override,
                                        fastp2p_client **out);
 #endif

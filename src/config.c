@@ -252,11 +252,9 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                           .destination_port = (uint16_t)dst,
                           .protocol = op_string(a, "Protocol"),
                           .transport = parsed_transport,
-                          .relay_node = op_string(a, "RelayNode")};
-        uint64_t rule_id = 0;
-        rv = fastp2p_client_add_forward(*out, &f, &rule_id);
-        if (!rv && prefer_v4)
-            fp_client_set_rule_prefer_ipv4(*out, rule_id, 1);
+                          .relay_node = op_string(a, "RelayNode"),
+                          .no_relay = (op_flag(a, "NoRelay") || op_flag(a, "noRelay")) ? 1 : 0};
+        rv = fastp2p_client_add_forward(*out, &f, NULL);
     }
     json_object *proxies = op_get(root, "socks5");
     if (!rv && proxies && !json_object_is_type(proxies, json_type_array))
@@ -311,10 +309,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                              .password = password,
                              .relay_node = op_string(p,"RelayNode"),
                              .no_relay = (op_flag(p,"NoRelay") || op_flag(p,"noRelay")) ? 1 : 0};
-        uint64_t rule_id = 0;
-        rv = fastp2p_client_add_socks5(*out, &proxy, &rule_id);
-        if (!rv && prefer_v4)
-            fp_client_set_rule_prefer_ipv4(*out, rule_id, 1);
+        rv = fastp2p_client_add_socks5(*out, &proxy, NULL);
     }
     json_object *sdwan = NULL;
     if (!rv && json_object_object_get_ex(root, "sdwan", &sdwan) && sdwan &&

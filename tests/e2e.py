@@ -4,7 +4,7 @@
     tests/e2e.py build/test-e2e             forwards, a session, a gateway restart
     tests/e2e.py build/test-e2e sessions    the ways to find a peer for a session
     tests/e2e.py build/test-e2e recovery    a session while networks fail and change
-    tests/e2e.py build/test-e2e relay       a session that has or needs a relay site
+    tests/e2e.py build/test-e2e relay       sessions and forwards that have or need a relay site
 
 The last two run their cases at the same time, or only those that contain the
 next argument.
@@ -79,6 +79,83 @@ def transfer(port, size):
             size -= len(data)
 
 
+def udp_echo():
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+
+    def serve():
+        while True:
+            data, who = server.recvfrom(65536)
+            server.sendto(data, who)
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
+
+
+def udp_transfer(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+        c.settimeout(2)
+        for size in (1, 1200, 1400, 8192):
+            data = os.urandom(size)
+            c.sendto(data, ("127.0.0.1", port))
+            if c.recv(65536) != data:
+                raise OSError("a wrong packet")
+
+
+def socks_transfer(port, host, target):
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as c:
+        c.sendall(b"\5\1\0")
+        if c.recv(2) != b"\5\0":
+            raise OSError("no SOCKS5")
+        c.sendall(b"\5\1\0\3" + bytes([len(host)]) + host.encode() + target.to_bytes(2, "big"))
+        if (answer := c.recv(10))[:2] != b"\5\0":
+            raise OSError(f"SOCKS5 says {answer[1:2].hex()}")
+        c.sendall(b"hello")
+        if c.recv(5) != b"hello":
+            raise OSError("a wrong answer")
+
+
+def rule(port, target, protocol="tcp", **more):
+    return {"AppName": f"{protocol} {port}", "Protocol": protocol, "BindIP": "127.0.0.1", "SrcPort": port,
+            "PeerNode": NAMES[1], "DstHost": "127.0.0.1", "DstPort": target, **more}
+
+
+class Ride:
+    """Sends and gets back a little at a time over one TCP connection until it is told to stop."""
+
+    def __init__(self, port):
+        self.c = socket.create_connection(("127.0.0.1", port), timeout=30)
+        self.stopping, self.count, self.gap, self.error = False, 0, 0, None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        last = time.time()
+        try:
+            while not self.stopping:
+                data, got = os.urandom(4096), b""
+                self.c.sendall(data)
+                while len(got) < len(data):
+                    if not (chunk := self.c.recv(65536)):
+                        raise OSError("closed early")
+                    got += chunk
+                if got != data:
+                    raise OSError("data corrupted")
+                self.count += 1
+                self.gap, last = max(self.gap, time.time() - last), time.time()
+                time.sleep(.01)
+        except OSError as e:
+            self.error = e
+
+    def end(self):
+        """The longest time without an answer, ms."""
+        self.stopping = True
+        self.thread.join(30)
+        self.c.close()
+        if self.error or not self.count:
+            raise SystemExit(f"FAIL the connection: {self.error} after {self.count} answers")
+        return int(self.gap * 1000)
+
+
 class Bench:
     """A gateway and the engines that use it."""
 
@@ -109,10 +186,10 @@ class Bench:
     def log(self, name):
         return (self.d / f"{name}.log").read_text(errors="replace")
 
-    def start(self, name, *args, apps=(), port=None, env=None):
+    def start(self, name, *args, apps=(), socks5=(), port=None, env=None):
         config = {"network": {"Node": name, "ServerHost": self.host, "ServerPort": port or self.gateway.port,
                               "Token": TOKEN, "AutoPortMapping": False,
-                              "UDPSTUNServers": [], "TCPSTUNServers": [], "TCPNatProbe": ""}, "apps": list(apps)}
+                              "UDPSTUNServers": [], "TCPSTUNServers": [], "TCPNatProbe": ""}, "apps": list(apps), "socks5": list(socks5)}
         (self.d / f"{name}.json").write_text(json.dumps(config))
         self.gateway.online.pop(name, None)
         with open(self.d / f"{name}.out", "wb") as out, open(self.d / f"{name}.log", "wb") as log:
@@ -151,7 +228,7 @@ class Bench:
 
 
 def forwards(b):
-    target, ports = echo(), {"tcp": free_port(), "quic": free_port()}
+    target, ports, udp, socks = echo(), {"tcp": free_port(), "quic": free_port()}, free_port(), free_port()
 
     def exercise(label):
         for transport, port in ports.items():
@@ -164,11 +241,17 @@ def forwards(b):
             b.until(f"{transport} forward {label}", ready)
             transfer(port, 4 << 20)
             print(f"PASS {transport} forward {label}", flush=True)
+        udp_transfer(udp)
+        for host in "127.0.0.1", "localhost":
+            socks_transfer(socks, host, target)
+        print(f"PASS UDP and SOCKS5 {label}", flush=True)
     b.start(NAMES[1], "answer")
     b.until("sign-in", lambda: b.gateway.signed_in == 1)
     b.start(NAMES[0], "call", NAMES[1], apps=[
         {"AppName": t, "Protocol": "tcp", "BindIP": "127.0.0.1", "SrcPort": p, "PeerNode": NAMES[1],
-         "DstHost": "127.0.0.1", "DstPort": target, "UnderlayProtocol": t} for t, p in ports.items()])
+         "DstHost": "127.0.0.1", "DstPort": target, "UnderlayProtocol": t} for t, p in ports.items()] +
+        [rule(udp, udp_echo(), "udp")], socks5=[
+            {"AppName": "socks", "BindIP": "127.0.0.1", "SrcPort": socks, "PeerNode": NAMES[1]}])
     b.until("sign-in", lambda: b.gateway.signed_in == 2)
     print("PASS both nodes signed in", flush=True)
     b.call(NAMES[0])
@@ -477,9 +560,10 @@ def relay(first):
             self.between.direct = direct
             self.env = {"FASTPEER_SITE_CA": str(b.cert), **(env or {})}
 
-        def start(self):
+        def start(self, apps=()):
             for name, peer in ((alpha, bravo), (bravo, alpha)):
-                self.b.start(name, "call", peer, port=self.between.ports[name], env=self.env)
+                self.b.start(name, "call", peer, port=self.between.ports[name], env=self.env,
+                             apps=apps if name == alpha else ())
             self.b.until("sign-in", lambda: self.b.gateway.signed_in == 2)
 
         def out(self):
@@ -691,6 +775,48 @@ def relay(first):
         check(not c.sites[0].forwarded and not c.sites[0].pairs, "it was let in")
         return 0
 
+    def forward_moves(c):
+        """From the relay to a direct path. A rule without relay waits for that."""
+        target, port, strict = echo(), free_port(), free_port()
+        c.start([rule(port, target), rule(strict, target, NoRelay=True)])
+        ride = Ride(port)
+        c.b.until("the relay", lambda: ride.count > 50, 5)
+        done = []
+        waiting = threading.Thread(target=lambda: done.append(transfer(strict, 1 << 20)), daemon=True)
+        waiting.start()
+        time.sleep(2)
+        check(not done, "the strict rule used the relay")
+        c.between.direct = True
+        c.b.until("the strict rule", lambda: done, 20)
+        return ride.end()
+
+    def forward_direct_dies(c):
+        port = free_port()
+        c.start([rule(port, echo())])
+        ride = Ride(port)
+
+        def direct():
+            passed, count = c.sites[0].forwarded, ride.count
+            time.sleep(1)
+            return c.sites[0].forwarded - passed < 20 < ride.count - count
+        c.b.until("the direct path", direct, 20)
+        c.between.direct, passed = False, c.sites[0].forwarded
+        c.b.until("the relay", lambda: c.sites[0].forwarded > passed + 200, 8)
+        gap = ride.end()
+        check(100 < gap < 3000, f"it stood still for {gap} ms")
+        return gap
+
+    def forward_strict(c):
+        port = free_port()
+        c.start([rule(port, echo(), NoRelay=True)])
+        begin = time.time()
+        try:
+            transfer(port, 1024)
+        except OSError:
+            check(not c.sites[0].forwarded, "it used the site")
+            return int((time.time() - begin) * 1000)
+        raise SystemExit("FAIL it got through")
+
     short = {"env": {"WAIT_MS": "8000"}}
     cases = {
         "no direct path": (nothing_direct, {}),
@@ -713,6 +839,9 @@ def relay(first):
         "not permitted": (not_permitted, short),
         "the session wants no relay": (not_wanted, short),
         "wrong permits": (forged, short),
+        "a forward goes from the relay to a direct path": (forward_moves, {}),
+        "the direct path of a forward dies": (forward_direct_dies, {"direct": True}),
+        "a forward wants no relay": (forward_strict, {}),
     }
 
     def case(number, check_case, options):

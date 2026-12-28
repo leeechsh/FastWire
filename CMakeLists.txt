@@ -93,7 +93,7 @@ set(FASTP2P_CORE_SOURCES
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
   core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/relay_udp.c src/conn.c
-  src/client.c src/link.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
+  src/client.c src/link.c src/forward.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
   if(NOT FASTP2P_WINTUN_RESOURCE)
@@ -203,6 +203,17 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
       add_test(NAME conn-${case} COMMAND test-conn ${case})
       set_tests_properties(conn-${case} PROPERTIES TIMEOUT 60)
     endforeach()
+    # Forwards over the same simulated carriers, with real sockets at both sides.
+    add_executable(test-forward tests/test_forward.c src/forward.c src/link.c src/session.c src/session_key.c src/socks.c
+                   src/lookup.c src/wire.c src/secure.c core/pathset/fp_pathset.c)
+    target_compile_definitions(test-forward PRIVATE FASTP2P_STATIC "LINGER=(2*NS)")
+    target_link_libraries(test-forward PRIVATE fastp2p_quic ${FASTP2P_WEB_TARGET} ${FASTP2P_JSON_TARGET} Threads::Threads)
+    target_include_directories(test-forward PRIVATE include src common core/pathset)
+    foreach(case tcp stalled socks offline udp limits path quiet relay rules sharing)
+      add_test(NAME forward-${case} COMMAND test-forward ${case})
+      set_tests_properties(forward-${case} PROPERTIES TIMEOUT 60)
+    endforeach()
+    set_tests_properties(forward-sharing PROPERTIES RUN_SERIAL ON)
     # What our build of ngtcp2 must do when a connection moves.
     add_executable(test-quic-path tests/test_quic_path.c)
     target_link_libraries(test-quic-path PRIVATE fastp2p_quic)
@@ -318,14 +329,4 @@ if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND UNIX AND NOT ANDROID AND NOT CMAK
   target_link_libraries(test-mobile PRIVATE fastp2p_internal Threads::Threads)
   add_test(NAME mobile COMMAND test-mobile)
   set_tests_properties(mobile PROPERTIES TIMEOUT 30)
-  add_executable(test-flow-control tests/test_flow_control.c)
-  target_compile_options(test-flow-control PRIVATE -UNDEBUG)
-  target_link_libraries(test-flow-control PRIVATE fastp2p_internal)
-  add_test(NAME flow-control COMMAND test-flow-control)
-  set_tests_properties(flow-control PROPERTIES TIMEOUT 30)
-  add_executable(test-pending-forward tests/test_pending_forward.c)
-  target_compile_options(test-pending-forward PRIVATE -UNDEBUG)
-  target_link_libraries(test-pending-forward PRIVATE fastp2p_internal)
-  add_test(NAME pending-forward COMMAND test-pending-forward)
-  set_tests_properties(pending-forward PROPERTIES TIMEOUT 90)
 endif()

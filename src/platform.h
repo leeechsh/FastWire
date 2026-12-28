@@ -72,6 +72,11 @@ typedef intptr_t op_socket;
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+#ifdef _WIN32
+#define OP_MSG_TRUNC 0
+#else
+#define OP_MSG_TRUNC MSG_TRUNC
+#endif
 typedef struct {
     union {
         struct sockaddr sa;

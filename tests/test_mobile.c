@@ -4,7 +4,7 @@
 
 _Static_assert(NT == 2 * FP_SDWAN_MAX_PEERS, "keep two paths for each peer");
 _Static_assert(sizeof(fastp2p_client) <= 4 * 1024 * 1024, "mobile baseline grew");
-_Static_assert((32 + NP + 96 * NT + NA + NO + SDWAN_LAN_PROBE_SLOTS) *
+_Static_assert((32 + NP + 96 * NT + NA + FP_FORWARD_WAITS + SDWAN_LAN_PROBE_SLOTS) *
                    sizeof(struct curl_waitfd) <= 64 * 1024, "mobile poll stack grew");
 
 static void *wake_later(void *ctx) {
@@ -33,7 +33,7 @@ int main(void) {
     fastp2p_client *c;
     assert(!fastp2p_client_create(&cfg, &c));
     printf("client=%zu slots=%d poll=%zu\n", sizeof(*c), NT,
-           (32 + NP + 96 * NT + NA + NO + SDWAN_LAN_PROBE_SLOTS) * sizeof(struct curl_waitfd));
+           (32 + NP + 96 * NT + NA + FP_FORWARD_WAITS + SDWAN_LAN_PROBE_SLOTS) * sizeof(struct curl_waitfd));
     /* A gateway policy must not turn a consumer into a relay provider. */
     uint8_t policy[26] = {0};
     op_put64(policy, 1);

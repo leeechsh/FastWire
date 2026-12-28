@@ -130,10 +130,13 @@ typedef struct {
     const char *destination_host;
     uint16_t destination_port;
     const char *protocol;     /* tcp or udp */
-    fastp2p_transport transport; /* TCP punch or UDP punch + QUIC */
+    /* Checked, but without effect, like relay_node: forwards share the one
+     * connection to the peer, and the engine chooses its path. */
+    fastp2p_transport transport;
     /* Optional: relay this rule through a specific online node instead of
      * letting the gateway pick one. Empty/NULL keeps automatic selection. */
     const char *relay_node;
+    int no_relay; /* Optional; 1 = only over a direct path. */
 } fastp2p_forward;
 
 typedef struct {
