@@ -1,4 +1,4 @@
-/* FastP2P 引擎会话接口 v1，原型。只支持直连的 QUIC 线路。
+/* FastP2P 引擎会话接口 v1，原型。线路为 QUIC，直连打不通时经私有中继站点。
  * 连接在握手时核对对端的设备公钥。公钥由网关告知，因此应用没有固定公钥时，仍要相信网关。
  * 没有设置设备密钥时，引擎临时生成一个，key_status 为 UNAVAILABLE。
  *
@@ -125,7 +125,7 @@ typedef struct {
 /* ---- 建立会话 -------------------------------------------------------- */
 
 enum {
-    FASTP2P_CONNECT_NO_RELAY = 1u,    /* 只用局域网或直连 */
+    FASTP2P_CONNECT_NO_RELAY = 1u,    /* 只用局域网或直连。连上以后，与该对端的其他会话也不再用中继 */
     FASTP2P_CONNECT_REQUIRE_KEY = 2u, /* 对端没有设备密钥时以 EUNSUPPORTED 失败，不退回网关担保。
                                          本机没有设置密钥时 connect 返回 ESTATE。expected_key 隐含此项 */
     FASTP2P_CONNECT_NO_RECOVERY = 4u  /* 线路一断就结束，不等待恢复。不能与 recover_ms 同用 */

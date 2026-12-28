@@ -5,7 +5,9 @@
  *   test-e2e CONFIG CA_FILE call PEER   do that too, and for every line on
  *                                       stdin send data through a session.
  *                                       "keep" does so until the next line,
- *                                       "pin KEY" and "unpin" say what to expect
+ *                                       "pin KEY" and "unpin" say what to expect,
+ *                                       "direct" that no relay may be used,
+ *                                       "refused" that the next one ends at once
  *
  * It prints its public key. With KEYLESS in the environment it has none. */
 #include "fastp2p_service.h"
@@ -31,7 +33,7 @@
 enum { STREAM = 1, DATAGRAM = 2, SIZE = 4 << 20, WAIT = 30000 };
 
 static fastp2p_client *client;
-static bool keyless, pinned;
+static bool keyless, pinned, direct, refused;
 static uint8_t expected[32];
 
 static void event(fastp2p_client *c, const fastp2p_event *e, void *user) {
@@ -115,7 +117,9 @@ static void pause_ms(long ms) {
 }
 static fastp2p_session *open_session(const char *peer) {
     fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = peer, .service = SERVICE,
-                                 .flags = keyless ? 0 : FASTP2P_CONNECT_REQUIRE_KEY, .timeout_ms = WAIT,
+                                 .flags = (keyless ? 0 : FASTP2P_CONNECT_REQUIRE_KEY) |
+                                          (direct ? FASTP2P_CONNECT_NO_RELAY : 0),
+                                 .timeout_ms = getenv("WAIT_MS") ? (uint32_t)atoi(getenv("WAIT_MS")) : WAIT,
                                  .expected_key = pinned ? expected : NULL};
     fastp2p_session *s;
     long from = now_ms();
@@ -127,8 +131,11 @@ static fastp2p_session *open_session(const char *peer) {
         if (info.state == FASTP2P_SESSION_OPEN)
             break;
         if (info.state == FASTP2P_SESSION_CLOSED) {
-            printf("FAILED session: %d %s\n", info.close_code, info.close_reason);
-            exit(1);
+            printf("%s session: %d %s\n", refused ? "refused" : "FAILED", info.close_code, info.close_reason);
+            if (!refused)
+                exit(1);
+            fastp2p_session_release(s);
+            return NULL;
         }
         pause_ms(1);
     }
@@ -140,6 +147,13 @@ static fastp2p_session *open_session(const char *peer) {
     }
     return s;
 }
+static void show_path(fastp2p_session *s, int *last) {
+    static const char *const names[] = {"none", "lan", "direct", "node", "site"};
+    fastp2p_session_stats stats = {.struct_size = sizeof(stats)};
+    CHECK(fastp2p_session_get_stats(s, &stats));
+    if ((int)stats.path != *last)
+        printf("path %s\n", names[*last = (int)stats.path]);
+}
 /* Numbers go out in a stream all the time and must come back, each once and
  * in order, whatever happens to the network. */
 static void keep(const char *peer) {
@@ -149,10 +163,13 @@ static void keep(const char *peer) {
     long begun = now_ms(), last = begun, gap = 0, stop = 0;
     size_t have = 0;
     uint8_t in[8];
+    int path = -1;
+    show_path(s, &path);
     puts("keeping");
     while (!stop || (received < sent && now_ms() < stop + 5000)) {
         fastp2p_session_info info = {.struct_size = sizeof(info)};
         CHECK(fastp2p_session_get_info(s, &info));
+        show_path(s, &path);
         if (info.state != state) {
             state = info.state;
             printf("%s after %ld ms\n", state == FASTP2P_SESSION_OPEN ? "recovered" :
@@ -224,6 +241,8 @@ static void call(const char *peer) {
         puts("FAILED datagram data");
         exit(1);
     }
+    int path = -1;
+    show_path(s, &path);
     puts("session passed");
     CHECK(fastp2p_session_close(s, 0, "done", 1000));
     fastp2p_session_release(s);
@@ -270,6 +289,12 @@ int main(int argc, char **argv) {
                         return 2;
             } else if (!strcmp(line, "unpin\n")) {
                 pinned = false;
+            } else if (!strcmp(line, "refused\n")) {
+                refused = true;
+                CHECK(open_session(argv[4]) ? FASTP2P_ESTATE : 0);
+                refused = false;
+            } else if (!strcmp(line, "direct\n")) {
+                direct = true;
             } else {
                 strcmp(line, "keep\n") ? call(argv[4]) : keep(argv[4]);
             }

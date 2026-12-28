@@ -31,11 +31,14 @@ void fp_hub_dispatch(fp_session_hub *);
 bool fp_hub_wanted(fp_session_hub *, unsigned *cursor, char peer[32]);
 /* Whether a session waits for a link to this peer. */
 bool fp_hub_waits(fp_session_hub *, const char *peer);
+/* Whether sessions with this peer may go over a relay. One that must not and is
+ * open decides for all. One that waits does so only if it is alone. */
+bool fp_hub_relay(fp_session_hub *, const char *peer);
 void fp_hub_fail(fp_session_hub *, const char *peer, int code, const char *reason);
 
 /* The gateway says that this peer has this key. Sessions that wait for it but
- * expect another one end. */
-void fp_hub_known(fp_session_hub *, const char *peer, const uint8_t key[32]);
+ * expect another one end. True: there were such, and nobody else waits. */
+bool fp_hub_known(fp_session_hub *, const char *peer, const uint8_t key[32]);
 
 /* q must be ready, and its handshake must have proved that the peer has key.
  * Free the link before q. self and peer are node names as the gateway knows

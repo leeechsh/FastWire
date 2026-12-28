@@ -45,6 +45,73 @@ static void proofs(void) {
     CHECK(fp_proof_read(&a, y, FP_PROOF_SIZE, 2) == 1 && a.seen && !a.done);
 }
 
+/* ---- a relay site without a network ---- */
+/* What one end sends is with the other at the next turn. */
+struct fp_channel {
+    fp_channel *next, *peer;
+    fp_relays *owner;
+    uint8_t permit; /* the first byte says who may use it */
+    uint64_t until;
+    void (*receive)(void *, const uint8_t *, size_t, uint64_t);
+    void *user;
+    struct { size_t size; uint8_t data[FP_RELAY_PACKET]; } queue[64];
+    unsigned count;
+};
+struct fp_relays { char name; };
+static fp_channel *channels;
+static struct { bool down; unsigned opened, passed; } site;
+static void pair_up(void) {
+    for (fp_channel *a = channels; a; a = a->next) {
+        a->peer = NULL;
+        for (fp_channel *b = channels; b; b = b->next)
+            if (!site.down && b->owner != a->owner && a->permit && b->permit)
+                a->peer = b;
+    }
+}
+fp_channel *fp_channel_open(fp_relays *r, const char *url, const uint8_t permit[FP_PERMIT_SIZE], uint64_t until,
+                            void (*receive)(void *, const uint8_t *, size_t, uint64_t), void *user) {
+    fp_channel *c = calloc(1, sizeof(*c));
+    CHECK(c && r && !strcmp(url, "wss://site/") && ++site.opened);
+    *c = (fp_channel){.next = channels, .owner = r, .permit = *permit, .until = until, .receive = receive, .user = user};
+    channels = c;
+    pair_up();
+    return c;
+}
+void fp_channel_renew(fp_channel *c, const uint8_t permit[FP_PERMIT_SIZE], uint64_t until) {
+    CHECK(until > c->until);
+    c->permit = *permit;
+    c->until = until;
+    pair_up();
+}
+void fp_channel_close(fp_channel *c) {
+    fp_channel **at = &channels;
+    while (*at != c)
+        at = &(*at)->next;
+    *at = c->next;
+    free(c);
+    pair_up();
+}
+fp_channel_state fp_channel_get(const fp_channel *c) {
+    return !c->permit ? FP_CHANNEL_REFUSED : c->peer ? FP_CHANNEL_PRESENT : FP_CHANNEL_ABSENT;
+}
+int fp_channel_send(fp_channel *c, const uint8_t *packet, size_t size) {
+    CHECK(size && size <= FP_RELAY_PACKET);
+    if (!c->peer)
+        return 0;
+    if (c->count == 64)
+        return 1;
+    c->queue[c->count].size = size;
+    memcpy(c->queue[c->count++].data, packet, size);
+    return 0;
+}
+static void pass_on(uint64_t now) {
+    for (fp_channel *c = channels; c; c = c->next) {
+        for (unsigned i = 0; c->peer && i < c->count; ++i, ++site.passed)
+            c->peer->receive(c->peer->user, c->queue[i].data, c->queue[i].size, now);
+        c->count = 0;
+    }
+}
+
 /* ---- two ends ---- */
 struct fastp2p_client { fp_session_hub *hub; };
 fp_session_hub *fp_client_hub(fastp2p_client *c) { return c->hub; }
@@ -56,6 +123,8 @@ typedef struct {
     int notes;
 } end;
 static end A, B;
+static fp_relays relays[2];
+static unsigned renewals;
 static void wake(void *user) { (void)user; }
 static void note(void *user, uint64_t punch, const char *text) { ++((end *)user)->notes; CHECK(punch && text); }
 static op_socket udp(op_addr *at) {
@@ -83,6 +152,9 @@ static void down(end *e) {
 static void step(end *e) {
     uint64_t now = op_monotonic_ns();
     uint8_t data[2048];
+    char asks[32];
+    for (unsigned at = 0; fp_peers_next_permit(e->peers, &at, asks, now);)
+        ++renewals;
     if (e->listener[0] >= 0)
         for (;;) {
             op_addr from = {.len = sizeof(from.u.storage)};
@@ -111,7 +183,10 @@ static void turn(void) {
         uint64_t next = fp_peers_deadline(both[i]->peers, now);
         at = next < at ? next : at;
     }
+    for (fp_channel *c = channels; c; c = c->next)
+        at = c->count ? now : at;
     poll(p, n, at <= now ? 0 : (int)((at - now + MS - 1) / MS));
+    pass_on(op_monotonic_ns());
     step(&A);
     step(&B);
 }
@@ -382,20 +457,115 @@ static void becomes_shared(void) {
     CHECK(state(sa) == FASTP2P_SESSION_OPEN);
 }
 
+/* ---- relays ---- */
+static void permit(uint8_t a, uint8_t b, unsigned ms) {
+    fp_peers_site s = {.url = "wss://site/"};
+    s.permit[0] = a;
+    fp_peers_permit(A.peers, "node-bravo", &s, 1, ms * MS, op_monotonic_ns());
+    s.permit[0] = b;
+    fp_peers_permit(B.peers, "node-alpha", &s, 1, ms * MS, op_monotonic_ns());
+}
+static fastp2p_path_kind path(void) {
+    fastp2p_session_stats s = {.struct_size = sizeof(s)};
+    CHECK(!fastp2p_session_get_stats(sa, &s));
+    return s.path;
+}
+static void relayed(void) {
+    fp_peers_set_relays(A.peers, &relays[0]);
+    fp_peers_set_relays(B.peers, &relays[1]);
+    site.opened = site.passed = 0;
+    session();
+    pair p = punch(71);
+    permit(1, 1, 60000);
+    spend(60);
+    CHECK(site.passed && !connected(&A, "node-bravo")); /* proven, but nothing is agreed */
+    agree(p);
+    served();
+    CHECK(path() == FASTP2P_PATH_SITE_RELAY && fp_peers_relayed(A.peers, "node-bravo", op_monotonic_ns()));
+    /* The punch goes on, and what it finds joins that connection. */
+    CHECK(!fp_attempt_result(p.a) && !fp_attempt_result(p.b));
+    uint64_t now = op_monotonic_ns();
+    CHECK(!fp_peers_seeks(A.peers, "node-bravo", now));
+    uint32_t wa, wb;
+    open_way(p, &wa, &wb);
+    UNTIL(won(p));
+    leave(p);
+    UNTIL(path() == FASTP2P_PATH_DIRECT);
+    CHECK(state(sa) == FASTP2P_SESSION_OPEN && !fp_peers_relayed(A.peers, "node-bravo", op_monotonic_ns()));
+    /* The site goes away and returns: a way of its own again, without a punch. */
+    site.down = true;
+    pair_up();
+    spend(50);
+    site.down = false;
+    pair_up();
+    unsigned passed = site.passed;
+    spend(1300);
+    CHECK(site.passed > passed && site.opened == 2);
+    CHECK(state(sa) == FASTP2P_SESSION_OPEN);
+}
+/* The punch fails, the relay does not need it. */
+static void relay_without_punch(void) {
+    fp_peers_set_relays(A.peers, &relays[0]);
+    fp_peers_set_relays(B.peers, &relays[1]);
+    site.down = true;
+    session();
+    pair p = punch(72);
+    permit(1, 1, 3000);
+    agree(p);
+    spend(50);
+    fp_attempt_free(p.a);
+    fp_attempt_free(p.b);
+    site.down = false;
+    pair_up();
+    served();
+    uint64_t now = op_monotonic_ns();
+    CHECK(path() == FASTP2P_PATH_SITE_RELAY && !fp_peers_seeks(A.peers, "node-bravo", now));
+    CHECK(fp_peers_seeks(A.peers, "node-bravo", now + 2000 * MS)); /* and tries again */
+    fp_peers_moved(A.peers);
+    CHECK(fp_peers_seeks(A.peers, "node-bravo", now));
+    renewals = 0;
+    UNTIL(renewals == 2); /* both, at half time */
+    permit(1, 1, 60000);
+    spend(1700);
+    CHECK(renewals == 2 && state(sa) == FASTP2P_SESSION_OPEN);
+    /* No longer allowed. */
+    fp_peers_permit(A.peers, "node-bravo", NULL, 0, 0, op_monotonic_ns());
+    unsigned passed = site.passed;
+    UNTIL(state(sa) == FASTP2P_SESSION_RECOVERING);
+    CHECK(site.passed <= passed + 8);
+}
+/* One end has no valid permit. */
+static void relay_refused(void) {
+    fp_peers_set_relays(A.peers, &relays[0]);
+    fp_peers_set_relays(B.peers, &relays[1]);
+    site.passed = 0;
+    session();
+    pair p = punch(73);
+    permit(1, 0, 60000);
+    agree(p);
+    spend(300);
+    CHECK(!site.passed && !connected(&A, "node-bravo"));
+    CHECK(!fp_peers_connected(B.peers, "node-alpha", op_monotonic_ns()));
+    fp_attempt_free(p.a);
+    fp_attempt_free(p.b);
+}
+
 int main(void) {
-    static void (*const cases[])(void) = {own_sockets, shared_listener, restarted, given_up, becomes_shared, same_address, replaced};
+    static void (*const cases[])(void) = {own_sockets, shared_listener, restarted, given_up, becomes_shared, same_address, replaced,
+                                         relayed, relay_without_punch, relay_refused};
     proofs();
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
         up(&A, "node-alpha", 'a');
         up(&B, "node-bravo", bravo);
         cases[i]();
-        CHECK(A.notes || i == 3 || i == 5);
+        CHECK(A.notes || i == 3 || i == 5 || i == 9);
         release();
         if (service)
             fastp2p_listener_release(service);
         service = NULL;
         down(&A);
         down(&B);
+        CHECK(!channels);
         printf("PASS %u\n", i);
     }
     return 0;

@@ -12,6 +12,7 @@ nothing else on this computer is touched.
 """
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 
 from e2e import NAMES, Bench, ride_out, together
 from gateway import Probes
+from relay_site import Site
 
 HOST = "11.0.0.1"
 SKIPPED = 77
@@ -81,6 +83,19 @@ class World:
             for chain in ("FORWARD", "INPUT"):
                 self.at("hub", f"iptables -w 10 -D {chain} 1")
 
+    def udp(self, passes):
+        for chain in ("FORWARD", "INPUT"):
+            self.at("hub", f"iptables -w 10 -{'D' if passes else 'I'} {chain} -p udp -j DROP")
+
+    def udp_stops(self):
+        self.udp(False)
+        time.sleep(6)
+
+    def udp_stops_for_a_while(self):
+        self.udp_stops()
+        self.udp(True)
+        time.sleep(15)
+
     def move(self):
         self.at("alpha", "ip link set up1 down")
         self.at("alpha", "ip route replace default via 10.2.0.1")
@@ -102,19 +117,45 @@ CASES = {
     "bravo gets another public address": (World.new_public_address, 13),
     "nothing works any more": (World.cut, None),
 }
+# With a relay site at the address of the gateway. The paths that must follow.
+RELAYED = {
+    "UDP stops": (World.udp_stops, 3, "direct site"),
+    "UDP stops for a while": (World.udp_stops_for_a_while, 3, "direct site direct"),
+    "UDP never works": (lambda w: None, 1, "site"),
+    "UDP never works and alpha moves": (World.move, 9, "site"),
+}
+CASES.update(RELAYED)
 
 
 def inside(program, owner, number):
     """Runs in the hub of this case, where the gateway is."""
-    happen, limit = list(CASES.values())[number]
+    name = list(CASES)[number]
+    happen, limit = CASES[name][:2]
     world = World(owner, number)
     with tempfile.TemporaryDirectory(prefix="fastwire-") as d:
         Probes(HOST)
         b = Bench(program, shutil.which("openssl"), Path(d), HOST,
                   {n: ("ip", "netns", "exec", world.names[w]) for n, w in zip(NAMES, ("alpha", "bravo"))})
         try:
-            took = ride_out(b, lambda: happen(world), limit)
-            if any("punch udppunch" not in b.log(n) for n in NAMES):
+            env = {}
+            if name in RELAYED:
+                b.gateway.sites = [Site(b.key, b.cert, host=HOST)]
+                env["FASTPEER_SITE_CA"] = str(b.cert)
+            if "never" in name:
+                world.udp(False)
+
+            def act():
+                if RELAYED.get(name, ("", 0, ""))[2].startswith("direct"):
+                    b.until("a direct path", lambda: "path direct" in b.out(NAMES[0]), 15)
+                    time.sleep(1)
+                happen(world)
+            took = ride_out(b, act, limit, env=env, breaks=name not in RELAYED or "moves" in name)
+            paths = re.findall(r"^path (\w+)", b.out(NAMES[0]), re.M)
+            if name in RELAYED and " ".join(paths[paths[0] != RELAYED[name][2].split()[0]:]) != RELAYED[name][2]:
+                raise SystemExit(f"FAIL it took the paths {paths}")
+            if "never" in name:
+                took = f"open after {re.search(r'open after (.*) ms', b.out(NAMES[0]))[1]}, longest gap {took}"
+            elif any("punch udppunch" not in b.log(n) for n in NAMES):
                 raise SystemExit("FAIL the NATs were not punched")
             print(took)
         except BaseException:

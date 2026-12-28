@@ -1,6 +1,6 @@
 """A gateway for tests: sign-in, lookup and signaling for a few local clients.
 
-It accepts one token, keeps no state and grants no relay. It is NOT a gateway to
+It accepts one token and keeps no state. It is NOT a gateway to
 deploy: every client with the token may reach every other one.
 """
 import base64
@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import secrets
+import select
 import socket
 import ssl
 import struct
@@ -38,6 +39,49 @@ def certificate(directory, openssl="openssl", host="127.0.0.1"):
                     "-subj", "/CN=" + host, "-addext", "subjectAltName=IP:" + host,
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
     return key, cert
+
+
+class Stream:
+    """A TLS connection that one thread reads while others write. Python's own
+    file objects lose their place when both happen at once."""
+
+    def __init__(self, sock, timeout=60):
+        self.sock, self.timeout, self.lock, self.data = sock, timeout, threading.Lock(), b""
+        sock.setblocking(False)
+
+    def more(self):
+        end = time.monotonic() + self.timeout
+        while time.monotonic() < end:
+            with self.lock:
+                try:
+                    data = self.sock.recv(65536)
+                    self.data += data
+                    return bool(data)
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+            select.select([self.sock], [], [], 1)
+        return False
+
+    def read(self, size):
+        while len(self.data) < size and self.more():
+            pass
+        out, self.data = self.data[:size], self.data[size:]
+        return out
+
+    def readline(self, limit=65536):
+        while b"\n" not in self.data and len(self.data) < limit and self.more():
+            pass
+        return self.read(min(self.data.find(b"\n") + 1 or len(self.data), limit))
+
+    def write(self, data):
+        view = memoryview(data)
+        with self.lock:
+            while view:
+                try:
+                    view = view[self.sock.send(view):]
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    if not select.select([], [self.sock], [], 5)[1]:
+                        raise OSError("the other end does not read")
 
 
 class Client:
@@ -82,7 +126,6 @@ class Client:
             if size < 65536 else struct.pack("!BQ", 127, size)
         with self.lock:
             self.stream.write(bytes([128 | code]) + prefix + data)
-            self.stream.flush()
 
     def send(self, main, sub, body):
         if not isinstance(body, bytes):
@@ -133,6 +176,10 @@ class Gateway:
     differs from this computer. None drops it. sub is 1 for what the end that
     leads says, and 2 for the answer. knows_meetings: False for an old gateway.
 
+    versions: what to add to the session version that each of the two ends names.
+    sites: relay sites (relay_site.py) for everybody, or nobody if permits is
+    False. lifetime: of a permit, in seconds. renewed counts the later ones.
+
     keys: device keys to tell instead of what a client announced, by its name.
 
     A rendezvous is described in docs/rendezvous.zh-CN.md. meetings counts them."""
@@ -145,6 +192,7 @@ class Gateway:
         self.last, self.live, self.held, self.left = time.time_ns(), {}, {}, {}
         self.lock = threading.RLock()  # of what is about a rendezvous
         self.edit, self.keys = lambda sub, body: body, {}
+        self.versions, self.sites, self.permits, self.lifetime, self.renewed = (0, 0), [], True, 300, 0
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
         self.listener = socket.create_server((host, port))
@@ -176,8 +224,8 @@ class Gateway:
         client = None
         try:
             raw.settimeout(60)
-            with self.tls.wrap_socket(raw, server_side=True) as sock, sock.makefile("rwb") as stream:
-                client = self.sign_in(stream, sock)
+            with self.tls.wrap_socket(raw, server_side=True) as sock:
+                client = self.sign_in(Stream(sock), sock)
                 if client:
                     for code, data in client.frames():
                         if code == 9:
@@ -198,12 +246,10 @@ class Gateway:
         name = query.get("node", [""])[0]
         if (method, url.path) != ("GET", "/api/v1/login") or query.get("token") != [str(self.token)] or not name:
             stream.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            stream.flush()
             return None
         digest = hashlib.sha1((headers["Sec-WebSocket-Key"] + GUID).encode("ascii")).digest()
         stream.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      b"Sec-WebSocket-Accept: " + base64.b64encode(digest) + b"\r\n\r\n")
-        stream.flush()
         client = Client(name, stream, sock)
         client.meets = self.knows_meetings and query.get("rendezvous") == ["1"]
         with self.lock:
@@ -277,13 +323,31 @@ class Gateway:
             for to, other in ((peer, client), (client, peer)):
                 self.tell(to, 1, {"id": self.last, "peer": other.name, "primary": to is client,
                                   "key": self.keys.get(other.name, other.report.get("deviceKey")),
-                                  "secret": secret, "about": self.about(other)})
+                                  "secret": secret, "about": self.about(other), **self.relay(to, other)})
+
+    def relay(self, client, peer):
+        """The permits for one of two devices, if they may use a site."""
+        keys = [c.report.get("deviceKey") for c in (client, peer)]
+        return {"relay": {"seconds": self.lifetime,
+                          "sites": [{"url": s.url, "permit": s.permit(*keys, self.lifetime)} for s in self.sites]}} \
+            if self.sites and self.permits else {}
+
+    def renew(self, client, name):
+        with self.lock:
+            peer = self.online.get(name)
+            if peer and peer.report:
+                self.renewed += 1
+                self.tell(client, 4, {"peer": name, "key": peer.report["deviceKey"], **self.relay(client, peer)})
 
     def offer(self, client, body):
         with self.lock:
             ends = self.live.get(body["id"], ((), None, None))[0]
         if client in ends:
-            body = self.edit(1 if client is ends[0] else 2, body)
+            sub = 1 if client is ends[0] else 2
+            if "link" in body:
+                body["link"]["version"] += self.versions[sub - 1]
+            else:
+                body = self.edit(sub, body)
             if body is not None:
                 self.tell(ends[1 - ends.index(client)], 2, body)
 
@@ -308,6 +372,8 @@ class Gateway:
             self.ask(client, json.loads(body)["peer"], json.loads(body).get("seen", 0))
         elif (main, sub) == (8, 2) and client.meets:
             self.offer(client, json.loads(body))
+        elif (main, sub) == (8, 4) and client.meets:
+            self.renew(client, json.loads(body)["peer"])
         elif (main, sub) == (7, 0):
             peer = json.loads(body)["peerNode"]
             if peer in self.online:

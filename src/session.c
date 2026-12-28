@@ -1257,12 +1257,14 @@ static bool other_key(session *s, const uint8_t key[32]) {
     key_failed(s, "the peer has another device key");
     return true;
 }
-void fp_hub_known(fp_session_hub *h, const char *peer, const uint8_t key[32]) {
+bool fp_hub_known(fp_session_hub *h, const char *peer, const uint8_t key[32]) {
+    bool refused = false, waits = false;
     lock(&h->lock);
     for (session *s = h->sessions; s; s = s->next)
         if (s->state == FASTP2P_SESSION_CONNECTING && !s->link && !s->incoming && !strcmp(s->peer, peer))
-            (void)other_key(s, key);
+            *(other_key(s, key) ? &refused : &waits) = true;
     unlock(&h->lock);
+    return refused && !waits;
 }
 static void begin(session *s, fp_session_link *l, uint64_t now) {
     if (other_key(s, l->peer_key))
@@ -1293,7 +1295,7 @@ void fp_hub_service(fp_session_hub *h, uint64_t now) {
             fp_session_link *best = NULL;
             bool old = false;
             for (fp_session_link *l = h->links; l; l = l->next) {
-                if (strcmp(l->peer, s->peer))
+                if (strcmp(l->peer, s->peer) || (s->direct_only && l->stats.path == FASTP2P_PATH_SITE_RELAY))
                     continue;
                 int support = opq_session_support(l->q);
                 if (support > 0 && (!best || l->created > best->created))
@@ -1310,7 +1312,7 @@ void fp_hub_service(fp_session_hub *h, uint64_t now) {
             if (s->state == FASTP2P_SESSION_PENDING)
                 mark_closed(s, FASTP2P_ETIMEDOUT, "not accepted in time");
             else
-                mark_closed(s, FASTP2P_EUNREACH, "could not reach the peer directly");
+                mark_closed(s, FASTP2P_EUNREACH, "could not reach the peer");
         }
     }
     unlock(&h->lock);
@@ -1363,6 +1365,19 @@ bool fp_hub_waits(fp_session_hub *h, const char *peer) {
     for (unsigned cursor = 0; !waits && fp_hub_wanted(h, &cursor, name);)
         waits = !strcmp(name, peer);
     return waits;
+}
+bool fp_hub_relay(fp_session_hub *h, const char *peer) {
+    bool waits = false, allows = false, open = false;
+    lock(&h->lock);
+    for (session *s = h->sessions; s; s = s->next) {
+        if (s->state == FASTP2P_SESSION_CLOSED || strcmp(s->peer, peer))
+            continue;
+        allows |= !s->direct_only;
+        waits |= s->direct_only;
+        open |= s->direct_only && s->link;
+    }
+    unlock(&h->lock);
+    return !open && (allows || !waits);
 }
 void fp_hub_fail(fp_session_hub *h, const char *peer, int code, const char *reason) {
     lock(&h->lock);
@@ -1606,6 +1621,7 @@ int fastp2p_session_connect(fastp2p_client *c, const fastp2p_connect_options *o,
             s->grace = 0;
         else if (o->recover_ms)
             s->grace = (o->recover_ms + RECOVER_UNIT_MS - 1) / RECOVER_UNIT_MS * RECOVER_UNIT_MS * MS;
+        s->direct_only = (o->flags & FASTP2P_CONNECT_NO_RELAY) != 0;
         s->need_key = need;
         s->pinned = o->expected_key != NULL;
         if (s->pinned)

@@ -4,6 +4,10 @@
     tests/e2e.py build/test-e2e             forwards, a session, a gateway restart
     tests/e2e.py build/test-e2e sessions    the ways to find a peer for a session
     tests/e2e.py build/test-e2e recovery    a session while networks fail and change
+    tests/e2e.py build/test-e2e relay       a session that has or needs a relay site
+
+The last two run their cases at the same time, or only those that contain the
+next argument.
 
 Everything stays on 127.0.0.1 and needs no privileges.
 """
@@ -13,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -20,6 +25,7 @@ import threading
 import time
 
 from gateway import Gateway, Probes, certificate
+from relay_site import Site
 
 TOKEN = 9876543210123456  # above 2**53: a parser that uses floats breaks it
 NAMES = ("testAlpha", "testBravo")
@@ -293,6 +299,16 @@ def sessions(b):
     if "connecting directly" in b.log(alpha):
         raise SystemExit("FAIL it tried to connect")
     fresh()
+    b.gateway.keys[bravo] = key(alpha)
+    b.say(alpha, "pin " + key(bravo))
+    b.say(alpha, "refused")
+    b.until("the refusal", lambda: "refused session" in b.out(alpha), 3)
+    del b.gateway.keys[bravo]
+    took = b.call(alpha)[0]
+    if took > 2000:
+        raise SystemExit(f"FAIL it waited {took} ms")
+    print(f"PASS and at once when the gateway names the right one: {took} ms", flush=True)
+    fresh()
     b.gateway.keys[alpha] = key(bravo)
     refused("expects another device key", "a wrong key of the caller")
     fresh()
@@ -310,8 +326,7 @@ def sessions(b):
     # more or one less than its own.
     for by, advice in (((-1, 1), "update this device"), ((1, -1), "update the peer device")):
         fresh()
-        b.gateway.edit = lambda sub, body, by=by: {
-            **body, "link": {**body["link"], "version": body["link"]["version"] + by[sub - 1]}}
+        b.gateway.versions = by
         refused(advice, "sessions of another version: " + advice)
         if "punch udppunch" in b.log(bravo):
             raise SystemExit("FAIL a request of another version was accepted")
@@ -338,7 +353,7 @@ class Between:
 
     def __init__(self, bench):
         self.networks = {name: Network() for name in NAMES}
-        self.bench, self.pairs, self.paths_age, self.lose = bench, {}, 0, 0
+        self.bench, self.pairs, self.paths_age, self.lose, self.direct = bench, {}, 0, 0, True
         self.ports = {name: self.to_gateway(n) for name, n in self.networks.items()}
         bench.gateway.edit = self.edit
 
@@ -364,7 +379,11 @@ class Between:
                 a = server.accept()[0]
                 while network.down:
                     time.sleep(.01)
-                b = socket.create_connection(("127.0.0.1", self.bench.gateway.port))
+                try:
+                    b = socket.create_connection(("127.0.0.1", self.bench.gateway.port))
+                except OSError:
+                    a.close()
+                    continue
                 for x, y in ((a, b), (b, a)):
                     threading.Thread(target=carry, args=(x, y, network.age), daemon=True).start()
         threading.Thread(target=accept, daemon=True).start()
@@ -387,7 +406,7 @@ class Between:
             def carry(a, b):
                 while True:
                     data, _ = a.recvfrom(4096)
-                    if real[b] and all(n.works(age) for n, age in ages):
+                    if self.direct and real[b] and all(n.works(age) for n, age in ages):
                         b.sendto(data, ("127.0.0.1", real[b]))
             for x, y in ((here, there), (there, here)):
                 threading.Thread(target=carry, args=(x, y), daemon=True).start()
@@ -406,12 +425,13 @@ class Between:
         self.paths_age += 1
 
 
-def ride_out(b, happen, limit, ports=None):
+def ride_out(b, happen, limit, ports=None, env=None, breaks=True):
     """Keep a session while something happens. limit: how many seconds it may
-    then stand still in all. None: it must be given up after 15 s. Returns ms."""
+    then stand still in all. None: it must be given up after 15 s. breaks:
+    whether the session notices. Returns ms."""
     alpha, bravo = NAMES
     for name, peer in ((alpha, bravo), (bravo, alpha)):
-        b.start(name, "call", peer, port=ports and ports[name])
+        b.start(name, "call", peer, port=ports and ports[name], env=env)
     b.until("sign-in", lambda: b.gateway.signed_in == 2)
     stdin = b.processes[alpha].stdin
     stdin.write(b"keep\n")
@@ -425,7 +445,8 @@ def ride_out(b, happen, limit, ports=None):
         if code != "-13" or not 14000 <= int(after) <= 17000:
             raise SystemExit(f"FAIL it ended with {code} after {after} ms")
         return int(after)
-    b.until("recovery", lambda: re.search(r"recovered|closed", b.out(alpha)), limit)
+    if breaks:
+        b.until("recovery", lambda: re.search(r"recovered|closed", b.out(alpha)), limit)
     time.sleep(2)
     stdin.write(b"\n")
     stdin.flush()
@@ -436,16 +457,223 @@ def ride_out(b, happen, limit, ports=None):
     return int(kept[2])
 
 
+def relay(first):
+    alpha, bravo = NAMES
+    if not ssl.HAS_TLSv1_3:
+        raise SystemExit("this Python has no TLS 1.3, which relay sites need")
+
+    class Case:
+        """Two engines whose direct paths can be closed, and relay sites."""
+
+        def __init__(self, number, sites=1, direct=False, env=None):
+            self.d = first.d / str(number)
+            self.d.mkdir()
+            b = self.b = Bench(first.program, first.openssl, self.d)
+            self.sites = [Site(b.key, b.cert) for _ in range(sites)]
+            b.gateway.sites = self.sites
+            self.between = Between(b)
+            self.between.direct = direct
+            self.env = {"FASTPEER_SITE_CA": str(b.cert), **(env or {})}
+
+        def start(self):
+            for name, peer in ((alpha, bravo), (bravo, alpha)):
+                self.b.start(name, "call", peer, port=self.between.ports[name], env=self.env)
+            self.b.until("sign-in", lambda: self.b.gateway.signed_in == 2)
+
+        def out(self):
+            return self.b.out(alpha)
+
+        def paths(self):
+            return re.findall(r"^path (\w+)", self.out(), re.M)
+
+        def keep(self):
+            self.start()
+            self.b.say(alpha, "keep")
+            self.b.until("a session", lambda: "keeping" in self.out())
+
+        def path(self, name, seconds):
+            self.b.until("the path " + name, lambda: self.paths()[-1] == name or "closed" in self.out(), seconds)
+            check(self.paths()[-1] == name, "it was closed")
+
+        def kept(self, limit):
+            """Ends the session. All must have come through, never later than `limit` ms."""
+            time.sleep(1)
+            self.b.say(alpha)
+            self.b.until("the rest", lambda: re.search(r"kept|closed", self.out()), 10)
+            found = re.search(r"kept (\d+) of \1, longest gap (\d+) ms", self.out())
+            check(found, "it did not go on")
+            check(int(found[2]) <= limit, f"it stood still for {found[2]} ms")
+            return int(found[2])
+
+        def refused(self, seconds):
+            self.b.say(alpha)
+            self.b.processes.pop(alpha).wait(seconds)
+            check("could not reach the peer" in self.out(), "wrong answer: " + self.out())
+
+    def check(ok, what):
+        if not ok:
+            raise SystemExit("FAIL " + what)
+
+    def nothing_direct(c):
+        c.start()
+        took = c.b.call(alpha)[0]
+        check(c.paths() == ["site"] and took < 1500, f"path {c.paths()} after {took} ms")
+        return took
+
+    def no_addresses(c):
+        c.b.gateway.edit = lambda sub, body: None
+        return nothing_direct(c)
+
+    def both_at_once(c):
+        c.start()
+        took = max(c.b.call(alpha, bravo))
+        made = [c.b.log(n).count("connecting through") for n in NAMES]
+        check(made == [1, 1], f"{made} connections")
+        return took
+
+    def direct_dies(c):
+        c.keep()
+        c.path("direct", 10)
+        time.sleep(1)
+        c.between.direct = False
+        c.path("site", 5)
+        time.sleep(2)
+        c.between.direct = True
+        c.path("direct", 25)
+        return c.kept(2500)
+
+    def direct_later(c):
+        c.keep()
+        c.path("site", 1)
+        time.sleep(5)
+        c.between.direct = True
+        c.path("direct", 25)
+        return c.kept(500)
+
+    def site_restarts(c):
+        c.keep()
+        time.sleep(1)
+        old = c.sites[0]
+        old.stop()
+        time.sleep(1)
+        c.b.gateway.sites[0] = c.sites[0] = Site(c.b.key, c.b.cert, old.port, secret=old.secret)
+        c.b.until("the site", lambda: c.sites[0].forwarded > 100, 10)
+        return c.kept(6000)
+
+    def silent_connections(c):
+        c.keep()
+        time.sleep(1)
+        c.sites[0].silence()
+        c.b.until("new connections", lambda: c.sites[0].signed_in == 4, 10)
+        return c.kept(7000)
+
+    def one_of_two(c):
+        c.keep()
+        time.sleep(1.5)
+        used = max(c.sites, key=lambda s: s.forwarded)
+        used.stop()
+        return c.kept(1500)
+
+    def renewed(c):
+        c.b.gateway.lifetime = 4
+        c.keep()
+        time.sleep(11)
+        check(c.b.gateway.renewed >= 6 and not c.sites[0].refused, f"{c.b.gateway.renewed} renewals")
+        return c.kept(500)
+
+    def gateway_away(c):
+        c.b.gateway.lifetime = 10
+        c.keep()
+        c.b.gateway.stop()
+        time.sleep(7)  # it is time to renew, and nobody is there
+        used = subprocess.run(["ps", "-o", "time=", "-p", str(c.b.processes[alpha].pid)],
+                              capture_output=True, text=True).stdout
+        check(sum(float(t) * 60 ** i for i, t in enumerate(reversed(used.split(":")))) < 3, "it is busy: " + used)
+        c.b.restart_gateway()
+        c.b.gateway.sites, c.b.gateway.edit = c.sites, c.between.edit
+        c.b.until("a renewal", lambda: c.b.gateway.renewed or c.b.gateway.meetings, 10)
+        time.sleep(4)
+        return c.kept(1500)
+
+    def revoked(c):
+        c.b.gateway.lifetime = 5
+        c.keep()
+        time.sleep(1)
+        c.b.gateway.permits = False
+        c.b.until("the end of the relay", lambda: not c.sites[0].pairs, 8)
+        time.sleep(.5)
+        passed = c.sites[0].forwarded
+        c.b.until("the end", lambda: "closed with -13" in c.out(), 25)
+        check(c.sites[0].forwarded == passed, "it still forwarded")
+        return 0
+
+    def not_permitted(c):
+        c.b.gateway.permits = False
+        c.start()
+        c.refused(15)
+        check(not c.sites[0].signed_in, "it went to the site")
+        return 0
+
+    def not_wanted(c):
+        c.start()
+        c.b.say(alpha, "direct")
+        c.refused(15)
+        check(not c.sites[0].forwarded, "it used the site")
+        return 0
+
+    def forged(c):
+        """Permits for others and of another gateway get nobody anywhere."""
+        wrong = Site(c.b.key, c.b.cert)
+        right = c.sites[0].permit
+        wrong.url = c.sites[0].url
+        c.sites[0].permit = lambda own, peer, seconds: \
+            wrong.permit(own, peer, seconds) if own < peer else right(peer, own, seconds)
+        c.start()
+        c.refused(15)
+        check(not c.sites[0].forwarded and not c.sites[0].pairs, "it was let in")
+        return 0
+
+    short = {"env": {"WAIT_MS": "8000"}}
+    cases = {
+        "no direct path": (nothing_direct, {}),
+        "the peer never tells an address": (no_addresses, {}),
+        "both at once": (both_at_once, {}),
+        "the direct path dies and comes back": (direct_dies, {"direct": True}),
+        "a direct path later": (direct_later, {}),
+        "the site starts again": (site_restarts, {}),
+        "the connections to the site go silent": (silent_connections, {}),
+        "one of two sites stops": (one_of_two, {"sites": 2}),
+        "permits are renewed": (renewed, {}),
+        "the gateway is away for a while": (gateway_away, {}),
+        "permits are not renewed": (revoked, {}),
+        "not permitted": (not_permitted, short),
+        "the session wants no relay": (not_wanted, short),
+        "wrong permits": (forged, short),
+    }
+
+    def case(number, check_case, options):
+        c = Case(number, **options)
+        try:
+            return check_case(c)
+        except BaseException:
+            print(c.out(), [getattr(s, "why", None) for s in c.sites])
+            c.b.show()
+            raise
+        finally:
+            c.b.close()
+    together([(what, lambda i=i, how=how: case(i, *how)) for i, (what, how) in enumerate(cases.items())])
+
+
 def together(cases):
     """Run them at the same time: they mostly wait."""
-    failures = []
+    failures, chosen = [], "".join(sys.argv[3:4])
 
     def run(what, case):
         try:
             print(f"PASS {what}: {case()} ms", flush=True)
         except BaseException as e:
             failures.append(f"{what}: {e}")
-    threads = [threading.Thread(target=run, args=case) for case in cases]
+    threads = [threading.Thread(target=run, args=case) for case in cases if chosen in case[0]]
     for t in threads:
         t.start()
     for t in threads:
@@ -515,7 +743,7 @@ def main():
             raise SystemExit(f"ports 27180-27183 on 127.0.0.1 are needed: {e}")
         b = Bench(program, openssl, Path(d))
         try:
-            {"sessions": sessions, "recovery": recovery}.get(sys.argv[-1], forwards)(b)
+            {"sessions": sessions, "recovery": recovery, "relay": relay}.get("".join(sys.argv[2:3]), forwards)(b)
         except BaseException:
             b.show()
             raise

@@ -92,7 +92,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  core/pathset/fp_pathset.c src/proof.c src/peers.c src/conn.c
+  core/pathset/fp_pathset.c src/proof.c src/peers.c src/relay.c src/conn.c
   src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
@@ -262,7 +262,8 @@ if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND UNIX AND NOT ANDROID AND NOT CMAK
   add_test(NAME e2e COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e>)
   add_test(NAME e2e-sessions COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> sessions)
   add_test(NAME e2e-recovery COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> recovery)
-  set_tests_properties(e2e e2e-sessions e2e-recovery PROPERTIES TIMEOUT 240 RESOURCE_LOCK probe-ports)
+  add_test(NAME e2e-relay COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> relay)
+  set_tests_properties(e2e e2e-sessions e2e-recovery e2e-relay PROPERTIES TIMEOUT 240 RESOURCE_LOCK probe-ports)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME netns-recovery COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/netns.py" $<TARGET_FILE:test-e2e>)
     set_tests_properties(netns-recovery PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)

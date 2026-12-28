@@ -1,6 +1,7 @@
 #ifndef FP_PEERS_H
 #define FP_PEERS_H
 #include "conn.h"
+#include "relay.h"
 
 /* Everything between a punch and the sessions: it proves the addresses that
  * punching found, keeps the sockets that work, and has one connection per
@@ -10,6 +11,10 @@
  * first success. Each address it tries is a way. Several may succeed, for
  * example one over the internet and one inside a shared network: all of them
  * become carriers of the connection.
+ *
+ * Relay sites belong to the peer, not to a punch. They are ways too, open from
+ * the first punch until some time after the last use. So a session need not
+ * wait for a direct path, and has another when that dies.
  *
  * All functions belong to the owner thread. Times are monotonic ns. */
 typedef struct fp_peers fp_peers;
@@ -27,6 +32,20 @@ void fp_peers_free(fp_peers *);
 /* The Ed25519 key of this device, which connections made from now on prove.
  * Before the first attempt. */
 int fp_peers_set_key(fp_peers *, EVP_PKEY *key);
+/* Set before the first attempt and taken away after fp_peers_end(). */
+void fp_peers_set_relays(fp_peers *, fp_relays *);
+/* The sites that the gateway permits with this peer, best first. They replace
+ * the earlier ones. Nothing happens if we have nothing to do with the peer. */
+#define FP_PEER_SITES 3
+typedef struct {
+    const char *url;
+    uint8_t permit[FP_PERMIT_SIZE];
+} fp_peers_site;
+void fp_peers_permit(fp_peers *, const char *peer, const fp_peers_site *, unsigned count, uint64_t lifetime, uint64_t now);
+/* Peers whose permits are to be renewed now. Each is named again after some
+ * time if there was no answer. cursor starts at 0. */
+bool fp_peers_next_permit(fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
+
 /* End every connection and tell the peers. No attempt may be in use. */
 void fp_peers_end(fp_peers *, int code, const char *reason, uint64_t now);
 /* Whether there is a connection, also one that is being set up or restored. */
@@ -35,8 +54,13 @@ bool fp_peers_connected(const fp_peers *, const char *peer, uint64_t now);
 /* No path to a peer answers, though sessions use it: the gateway may be cut
  * off as well. */
 bool fp_peers_cut(const fp_peers *, uint64_t now);
-/* Such a connection has not come back by itself and needs a punch. */
+/* A punch would help: the connection has not come back by itself, or it has
+ * only a relay and the last try is long enough ago. */
 bool fp_peers_seeks(const fp_peers *, const char *peer, uint64_t now);
+/* It uses a relay now, so a direct path is still wanted. */
+bool fp_peers_relayed(const fp_peers *, const char *peer, uint64_t now);
+/* The network has changed: try again soon. */
+void fp_peers_moved(fp_peers *);
 /* All of these peers. cursor starts at 0. */
 bool fp_peers_next_seek(const fp_peers *, unsigned *cursor, char peer[32], uint64_t now);
 
@@ -64,7 +88,7 @@ op_socket fp_attempt_undial(fp_attempt *, uint32_t way);
 bool fp_attempt_match(const fp_attempt *, const uint8_t *packet, size_t size);
 /* A packet read from the socket before dial() took it. */
 void fp_attempt_packet(fp_attempt *, uint32_t way, const op_addr *from, const uint8_t *packet, size_t size, uint64_t now);
-/* 1 a way works, 0 not yet, -1 it cannot succeed any more */
+/* 1 a way works, 0 not yet, -1 it cannot succeed any more. Relays do not count. */
 int fp_attempt_result(const fp_attempt *);
 /* Done with it. After success the other ways get a moment to finish. If one
  * of its sockets is bound to `port`, it becomes the shared one of `family`:

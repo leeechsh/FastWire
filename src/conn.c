@@ -371,5 +371,6 @@ fp_conn_status fp_conn_get(const fp_conn *c, uint64_t now) {
     s.suspect = p.suspect;
     s.seek = p.seek;
     s.recovering = p.state != FP_PATHSET_UP;
+    s.relayed = c->kind == FASTP2P_PATH_SITE_RELAY;
     return s;
 }

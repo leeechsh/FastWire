@@ -588,6 +588,7 @@ typedef struct {
     /* A punch for sessions. It makes no tunnel: what it finds goes to peers.c. */
     fp_attempt *attempt;
     uint32_t way, side_way; /* the punched address, and the private one */
+    uint8_t linked;         /* a rendezvous: the peer told its version and connection */
     uint8_t offered;        /* a rendezvous: the peer told how it wants to connect */
     uint64_t cgn_sidecar_due_at;
     uint64_t cgn_udp_next_tx_at;
@@ -1119,6 +1120,7 @@ struct fastp2p_client {
     unsigned embed_flags;
     fp_session_hub *hub;
     fp_peers *peers; /* connections that carry the sessions */
+    fp_relays *sites; /* and the relay sites they may use, while running */
     bool adaptive_access;
     fp_access_wait_fn access_wait;
 #ifdef _WIN32
@@ -11622,24 +11624,28 @@ static uint16_t ipv6_udp_listener_port(const fastp2p_client *c, const tunnel *t)
 }
 
 /* Sessions meet through the gateway, see docs/rendezvous.zh-CN.md. */
-enum { MAIN_MEET = 8, MEET_ASK = 0, MEET_START = 1, MEET_OFFER = 2, MEET_END = 3 };
-#define LINK_VERSION 2 /* 2: the handshake proves the device keys */
+enum { MAIN_MEET = 8, MEET_ASK = 0, MEET_START = 1, MEET_OFFER = 2, MEET_END = 3, MEET_RELAY = 4 };
+#define LINK_VERSION 3 /* 2: the handshake proves the device keys. 3: relay sites, link before the addresses */
 #define MEET_WAIT (20 * NS) /* the gateway answers sooner, also if it waits for the peer */
 #define MEET_OFFER_WAIT (7 * NS) /* both measure from the start, for 5 s and a last sample at most */
 #define MEET_PARKED (UINT64_MAX / 2)
-static void publish_link(const tunnel *t, json_object *j) {
-    json_object *link = json_object_new_object();
-    op_ju(link, "version", LINK_VERSION);
-    if (t->attempt)
-        op_ju(link, "connection", fp_attempt_connection(t->attempt));
-    json_object_object_add(j, "link", link);
-}
 /* How we want to connect. The gateway finds the peer of a rendezvous itself. */
 static void send_offer(fastp2p_client *c, const tunnel *t, int legacy, json_object *j) {
     if (t->attempt)
         ws_json(c, MAIN_MEET, MEET_OFFER, j);
     else
         push(c, t->peer, legacy, j);
+}
+/* The first offer. It waits for no measurement, so that a relay site can carry
+ * the connection meanwhile. */
+static void send_link(fastp2p_client *c, const tunnel *t) {
+    json_object *j = json_object_new_object(), *link = json_object_new_object();
+    op_ju(link, "version", LINK_VERSION);
+    op_ju(link, "connection", fp_attempt_connection(t->attempt));
+    op_ju(j, "id", t->id);
+    json_object_object_add(j, "link", link);
+    send_offer(c, t, 0, j);
+    json_object_put(j);
 }
 static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
     uint64_t cur_now = now_arg ? now_arg : mono();
@@ -11721,8 +11727,6 @@ static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
     }
     publish_priv_host_candidates(c, t, j);
-    if (t->attempt)
-        publish_link(t, j);
     op_ju(j, "id", t->id);
     if (t->initiator) {
         /* A retry replaces only the unjoined leg of the same authenticated
@@ -19807,7 +19811,39 @@ static void session_punch(fastp2p_client *c, const char *peer, const uint8_t *ke
             t->ipv6_only = !a->ipv4_retry;
         }
     }
+    send_link(c, t);
     start_punch(c, ti);
+}
+/* Up to FP_PEER_SITES sites from a START or RELAY. */
+static unsigned relay_sites(json_object *relay, fp_peers_site *out, uint64_t *lifetime) {
+    json_object *list = op_get(relay, "sites");
+    uint64_t seconds = op_integer(relay, "seconds");
+    unsigned count = 0;
+    if (!json_object_is_type(list, json_type_array) || !seconds || seconds > 86400)
+        return 0;
+    *lifetime = seconds * NS;
+    for (size_t i = 0; i < json_object_array_length(list) && count < FP_PEER_SITES; ++i) {
+        json_object *site = json_object_array_get_idx(list, i);
+        const char *permit = op_string(site, "permit");
+        unsigned n = 0;
+        if (strlen(permit) != FP_PERMIT_SIZE * 2)
+            continue;
+        for (; n < FP_PERMIT_SIZE; ++n) {
+            int hi = hex_value(permit[n * 2]), lo = hex_value(permit[n * 2 + 1]);
+            if (hi < 0 || lo < 0)
+                break;
+            out[count].permit[n] = (uint8_t)((hi << 4) | lo);
+        }
+        out[count].url = op_string(site, "url");
+        count += n == FP_PERMIT_SIZE;
+    }
+    return count;
+}
+static void meet_relay(fastp2p_client *c, json_object *j) {
+    fp_peers_site sites[FP_PEER_SITES];
+    uint64_t lifetime = 0;
+    unsigned count = relay_sites(op_get(j, "relay"), sites, &lifetime);
+    fp_peers_permit(c->peers, op_string(j, "peer"), sites, count, lifetime, mono());
 }
 static void meet_start(fastp2p_client *c, json_object *j) {
     const char *peer = op_string(j, "peer");
@@ -19818,18 +19854,25 @@ static void meet_start(fastp2p_client *c, json_object *j) {
     if (!id || !valid_node(peer) || !strcmp(peer, c->node) || tunnel_by_id(c, id) >= 0 ||
         secret_from_hex(op_string(j, "secret"), secret) || secret_from_hex(op_string(j, "key"), key))
         return;
-    fp_hub_known(c->hub, peer, key);
+    bool refused = fp_hub_known(c->hub, peer, key);
     if (id > c->rendezvous_seen)
         c->rendezvous_seen = id;
     /* It replaces what we have. One end has lost it, or has given up. */
     for (int k = 0; k < NT; ++k)
         if (c->tunnels[k].state && c->tunnels[k].attempt && !strcmp(c->tunnels[k].peer, peer))
             release_superseded_tunnel_preserve_app(c, k, 0);
-    if (primary)
-        (void)session_rule(c, peer); /* to keep what follows */
+    app *rule = primary ? session_rule(c, peer) : NULL; /* to keep what follows */
+    if (primary && refused) { /* this is not the device we want */
+        if (rule) {
+            rule->asked_until = 0;
+            rule->retry = MEET_PARKED; /* until somebody waits again */
+        }
+        return;
+    }
     if (json_object_is_type(about, json_type_object) && !strcmp(op_string(about, "peerNode"), peer))
         learn_peer(c, about);
     session_punch(c, peer, key, id, secret, primary);
+    meet_relay(c, j);
     int ti = tunnel_by_id(c, id);
     if (ti >= 0 && !primary && op_get(about, "hasIPv6") && !op_integer(about, "hasIPv6"))
         c->tunnels[ti].peer_no_v6 = 1;
@@ -19841,29 +19884,26 @@ static void meet_offer(fastp2p_client *c, json_object *j) {
         return; /* of one that is over */
     tunnel *t = &c->tunnels[ti];
     json_object *link = op_get(j, "link");
-    uint64_t version = op_integer(link, "version");
-    if (version != LINK_VERSION) {
-        char peer[32];
-        copy_string(peer, sizeof(peer), t->peer);
-        if (!t->initiator) { /* the peer has not heard from us */
-            json_object *own = json_object_new_object();
-            op_ju(own, "id", t->id);
-            publish_link(t, own);
-            send_offer(c, t, 0, own);
-            json_object_put(own);
+    if (link) {
+        uint64_t version = op_integer(link, "version");
+        if (version != LINK_VERSION) {
+            char peer[32];
+            copy_string(peer, sizeof(peer), t->peer);
+            close_tunnel(c, ti, "the peer runs another version of the engine");
+            fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED,
+                        version > LINK_VERSION ? "update this device" : "update the peer device");
+            return;
         }
-        close_tunnel(c, ti, "the peer runs another version of the engine");
-        fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED,
-                    version > LINK_VERSION ? "update this device" : "update the peer device");
+        t->linked = 1;
+        fp_attempt_agree(t->attempt, op_integer(link, "connection"), mono());
         return;
     }
-    if (t->initiator ? t->state != T_REPLY : t->offered)
+    if (!t->linked || (t->initiator ? t->state != T_REPLY : t->offered))
         return;
     if (!offered_address(j, OP_FAM_V4) && !offered_address(j, OP_FAM_V6)) {
         close_tunnel(c, ti, "the peer has no address");
         return;
     }
-    fp_attempt_agree(t->attempt, op_integer(link, "connection"), mono());
     if (t->initiator) {
         learn_reply(c, ti, j);
         return;
@@ -19896,6 +19936,7 @@ static void meet_end(fastp2p_client *c, json_object *j) {
 /* The gateway has forgotten what we were part of, and we may have moved. */
 static void meet_reset(fastp2p_client *c) {
     c->rendezvous_seen = 0;
+    fp_peers_moved(c->peers);
     for (int k = 0; k < NT; ++k)
         if (c->tunnels[k].state && c->tunnels[k].attempt)
             release_superseded_tunnel_preserve_app(c, k, 0);
@@ -20492,6 +20533,8 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             meet_offer(c, j);
         else if (sub == MEET_END)
             meet_end(c, j);
+        else if (sub == MEET_RELAY)
+            meet_relay(c, j);
     } else if (main == 7 && sub == 1) {
         learn_peer(c, j);
     } else if (main == 3 && sub == PUSH_ONLINE && c->login_ok) {
@@ -28329,9 +28372,10 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
         if (!a->used || !a->engine)
             continue;
         if (fp_peers_connected(c->peers, a->peer, now)) {
-            /* A punch that began for this connection may finish: it adds a path. */
+            /* A punch may finish: it adds a path. Over a relay the rule keeps what
+             * it has learned for the next one. */
             const tunnel *t = a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
-            if (!fp_peers_seeks(c->peers, a->peer, now) && !(t && t->attempt && fp_attempt_connection(t->attempt)))
+            if (!(t && t->attempt) && !fp_peers_seeks(c->peers, a->peer, now) && !fp_peers_relayed(c->peers, a->peer, now))
                 release_engine_rule(c, a);
             continue;
         }
@@ -28344,6 +28388,12 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
         /* The application may ask again at once. */
         if (a->engine_idle && now - a->engine_idle >= 30 * NS)
             release_engine_rule(c, a);
+    }
+    for (unsigned cursor = 0; c->login_ok && c->report_ok && fp_peers_next_permit(c->peers, &cursor, peer, now);) {
+        json_object *j = json_object_new_object();
+        op_js(j, "peer", peer);
+        ws_json(c, MAIN_MEET, MEET_RELAY, j);
+        json_object_put(j);
     }
     for (unsigned cursor = 0; fp_peers_next_seek(c->peers, &cursor, peer, now);) {
         app *a = session_rule(c, peer);
@@ -29621,6 +29671,8 @@ static void report_client(fastp2p_client *c) {
     /* The gateway tells it to those who connect to us. */
     uint8_t key[FP_SESSION_SECRET];
     if (!fp_peers_set_key(c->peers, device_key(c)) && fp_key_public(c->device_key, key)) {
+        if (!c->sites)
+            fp_peers_set_relays(c->peers, c->sites = fp_relays_new(c->multi, c->device_key, getenv("FASTPEER_SITE_CA")));
         char hex[FP_SESSION_SECRET * 2 + 1];
         secret_to_hex(key, hex);
         op_js(j, "deviceKey", hex);
@@ -30178,7 +30230,7 @@ static void service_gateway(fastp2p_client *c) {
                 handled = true;
                 break;
             }
-        if (handled)
+        if (handled || fp_relays_done(c->sites, message, mono()))
             continue;
         if (message->msg != CURLMSG_DONE || message->easy_handle != c->ws)
             continue;
@@ -32378,6 +32430,7 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         return;
     }
     if (why) {
+        fp_peers_moved(c->peers);
         if (adaptive_mesh(c))
             for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
                 fp_sdwan_peer *p = &c->sdwan->peers[i];
@@ -32421,6 +32474,7 @@ static void check_gateway(fastp2p_client *c, uint64_t now) {
         c->gateway_check_at = 0;
         return;
     }
+    fp_relays_check(c->sites, now);
     if (!c->ws) {
         c->gateway_check_at = 0;
         if (c->reconnect_at > now + NS)
@@ -35827,7 +35881,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         tick_socks(c, now);
         tick_overlays(c, now);
     }
+    fp_relays_receive(c->sites, now);
     fp_peers_service(c->peers, now);
+    fp_relays_send(c->sites, now);
     fp_hub_dispatch(c->hub);
     unsigned cap = mobile_wait(c, c->mobile.generation ? mono() : now, packets_before);
     if (wait_ms > cap)
@@ -35887,7 +35943,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         }
     }
     if (wait_ms) {
-        uint64_t cur = mono(), due = fp_peers_deadline(c->peers, cur);
+        uint64_t cur = mono(), due = fp_peers_deadline(c->peers, cur), other = fp_relays_deadline(c->sites, cur);
+        if (other < due)
+            due = other;
         if (due <= cur)
             wait_ms = 0;
         else if (due != UINT64_MAX && (due - cur + MS - 1) / MS < wait_ms)
@@ -35951,6 +36009,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         for (unsigned i = 0; i < fp_site_mesh_count(c->site_mesh) && count < POLL_EXTRA_CAP; ++i)
             if (fp_site_waitfd(fp_site_mesh_at(c->site_mesh, i), &extra[count]))
                 ++count;
+        count += fp_relays_waits(c->sites, extra + count, POLL_EXTRA_CAP - count);
         fp_peers_wait links[64];
         for (unsigned i = 0, n = fp_peers_waits(c->peers, links, 64); i < n && count < POLL_EXTRA_CAP; ++i)
             extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)links[i].fd,
@@ -36209,6 +36268,9 @@ static int stop_transport(fastp2p_client *c, bool switching) {
     for (int i = 0; i < NT; ++i)
         close_tunnel(c, i, NULL);
     fp_peers_end(c->peers, FASTP2P_ECLOSED, "engine stopped", mono());
+    fp_peers_set_relays(c->peers, NULL);
+    fp_relays_free(c->sites);
+    c->sites = NULL;
     for (int i = 0; i < NO; ++i)
         if (c->overlays[i].used)
             close_overlay(c, i, 0);

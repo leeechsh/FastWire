@@ -70,6 +70,7 @@ typedef struct {
     bool suspect;    /* no carrier answers: check the gateway connection too */
     bool seek;       /* find a new carrier, keep the old ones */
     bool recovering;
+    bool relayed;    /* open, over a relay site now */
     bool ended;
     int code;        /* once ended. 0: idle, or closed by the peer */
     const char *reason;
