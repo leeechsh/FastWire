@@ -7,6 +7,7 @@
 #include "wire.h"
 #include "quic.h"
 #include "session.h"
+#include "peers.h"
 #include "port_mapping.h"
 #include "socks.h"
 #include "stun.h"
@@ -333,6 +334,7 @@ enum tunnel_state {
     T_UNDERLAY,
     T_UDP_DIRECT,
     T_QUIC,
+    T_PROOF, /* sessions: an address was found, attempt proves it */
     T_DIRECT
 };
 enum { TCP_PREDICT_NONE, TCP_PREDICT_OPEN, TCP_PREDICT_DIAL, TCP_PREDICT_PAIR };
@@ -581,6 +583,9 @@ typedef struct {
     op_buffer cgn_sidecar_rx, cgn_sidecar_tx;
     op_socket cgn_udp_sidecar_fd;
     opq *cgn_quic;
+    /* A punch for sessions. It makes no tunnel: what it finds goes to peers.c. */
+    fp_attempt *attempt;
+    uint32_t way, side_way; /* the punched address, and the private one */
     uint64_t cgn_sidecar_due_at;
     uint64_t cgn_udp_next_tx_at;
     uint64_t spray_next_subburst_ns;
@@ -690,7 +695,6 @@ typedef struct {
     op_buffer rx, tx, alternate_rx;
     tcp_iperf_stream tcp_rx_mask, tcp_tx_mask, alternate_rx_mask, cgn_rx_mask, cgn_tx_mask;
     opq *quic;
-    fp_session_link *sessions; /* application sessions on quic */
     uint64_t session;
     uint8_t secret[FP_SESSION_SECRET];
     int keyed, key_acked, relay_wait, session_owner;
@@ -1105,6 +1109,7 @@ struct fastp2p_client {
     bool embedded;
     unsigned embed_flags;
     fp_session_hub *hub;
+    fp_peers *peers; /* connections that carry the sessions */
     bool adaptive_access;
     fp_access_wait_fn access_wait;
 #ifdef _WIN32
@@ -1196,7 +1201,6 @@ static int tcp_nat_level(const fastp2p_client *);
 static int refresh_families(fastp2p_client *);
 static void control_message(fastp2p_client *, uint16_t, uint16_t, const uint8_t *, size_t);
 static void close_tunnel(fastp2p_client *, int, const char *);
-static bool service_sessions(fastp2p_client *, tunnel *, uint64_t);
 static void tcp_array_close(fastp2p_client *, tunnel *);
 static void tcp_spray_close(fastp2p_client *, tunnel *);
 static void tcp_arm_hm_long_cool_on_close(fastp2p_client *, const tunnel *, int);
@@ -1287,7 +1291,8 @@ static const char *node_close_reason(const tunnel *t, const char *reason) {
         case T_TIME: return "schedule_timeout";
         case T_PUNCH: return t->path_count ? "candidate_timeout" : "punch_timeout";
         case T_UNDERLAY: return "underlay_timeout";
-        case T_QUIC: return "quic_timeout";
+        case T_QUIC:
+        case T_PROOF: return "quic_timeout";
         default: return "timeout";
         }
     }
@@ -1420,6 +1425,12 @@ static void close_cgn_sidecar(tunnel *t) {
     if (t->cgn_quic) {
         opq_free(t->cgn_quic);
         t->cgn_quic = NULL;
+    }
+    if (t->side_way) {
+        op_socket fd = fp_attempt_undial(t->attempt, t->side_way);
+        if (fd >= 0)
+            op_close(fd);
+        t->side_way = 0;
     }
     if (t->cgn_udp_sidecar_fd >= 0) {
         op_close(t->cgn_udp_sidecar_fd);
@@ -1927,6 +1938,9 @@ static void emit(fastp2p_client *c, fastp2p_event_type type, uint64_t id, int co
         --c->in_callback;
     }
 }
+static void peers_note(void *user, uint64_t punch, const char *text) {
+    emit(user, FASTP2P_EVENT_TUNNEL, punch, 0, text);
+}
 static void set_state(fastp2p_client *c, fastp2p_state s, const char *msg) {
     if (c->state != s) {
         c->state = s;
@@ -2267,7 +2281,7 @@ static void arm_priv_host_sidecar(fastp2p_client *c, tunnel *t, int family, uint
     if (!c || !t || t->lan || t->relay_wait ||
         (family != OP_FAM_V4 && !family_wanted(c, OP_FAM_V4)) || has_cgn100_target ||
         t->peer_priv_count == 0u || t->peer_priv_listen_port == 0u ||
-        t->cgn_quic || t->cgn_udp_sidecar_fd >= 0 || t->cgn_sidecar_fd >= 0 ||
+        t->cgn_quic || t->side_way || t->cgn_udp_sidecar_fd >= 0 || t->cgn_sidecar_fd >= 0 ||
         t->cgn_sidecar_due_at != 0 || !fastp2p_env_enabled("FASTP2P_PRIV_HOST_PROBE", 1))
         return;
     if (!priv_probe_allow_and_note(c, t, now))
@@ -3383,7 +3397,8 @@ static void expire_ping(tunnel *t, uint64_t now) {
 static int tunnel_matches_rule(const tunnel *t, const app *a) {
     const char *peer = t->relay_wait ? t->relay_peer : t->peer;
     int transport_ok = (a->transport == t->transport) || (a->sdwan && !t->relay_wait);
-    if (t->node_grant || t->relay_link >= 0 || !transport_ok || strcmp(peer, a->peer))
+    if (t->node_grant || t->relay_link >= 0 || !transport_ok || strcmp(peer, a->peer) ||
+        !t->attempt != !a->engine)
         return 0;
     if (!t->relay_wait)
         return 1;
@@ -3754,8 +3769,6 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     }
     if (t->relay_link >= 0)
         release_relay(c, index);
-    fp_link_free(t->sessions, FASTP2P_EUNREACH, reason);
-    t->sessions = NULL;
     if (t->quic)
         opq_free(t->quic);
     probe_socket_close(t);
@@ -3767,6 +3780,8 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
         }
         op_close(t->fd);
     }
+    close_cgn_sidecar(t);
+    fp_attempt_free(t->attempt); /* may hold a socket on that port as well */
     if (!c->stopping && c->ws && c->public_port && c->listener[OP_FAM_V4] >= 0) {
         if (c->udp_listener[OP_FAM_V4] < 0)
             c->udp_listener[OP_FAM_V4] = socket_bound(1, NULL, c->public_port, BIND_PEER_LISTENER);
@@ -3778,7 +3793,6 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     close_hm_listeners(t);
     if (t->alternate_fd >= 0)
         op_close(t->alternate_fd);
-    close_cgn_sidecar(t);
     close_tcp_candidates(t);
     tcp_array_close(c, t);
     tcp_spray_close(c, t);
@@ -3863,7 +3877,7 @@ static void push_session_ack(fastp2p_client *c, const char *peer, uint64_t sessi
     json_object_put(j);
 }
 static int tunnel_has_users(const fastp2p_client *c, int index) {
-    if (c->tunnels[index].node_grant || fp_link_busy(c->tunnels[index].sessions))
+    if (c->tunnels[index].node_grant)
         return 1;
     for (int i = 0; i < NA; ++i)
         if (c->apps[i].used && c->apps[i].tunnel_index == index)
@@ -4176,7 +4190,7 @@ static int udp_listener_shared_busy(const fastp2p_client *c, int skip_index, int
         if (o->probes[family].borrowed && o->probes[family].fd == listener)
             return 1;
     }
-    return 0;
+    return fp_peers_uses_listener(c->peers, family);
 }
 
 #define UNIQUE_TUNNEL_PORT_TRIES (NT + 4)
@@ -4184,7 +4198,7 @@ static int udp_listener_shared_busy(const fastp2p_client *c, int skip_index, int
 static int local_port_used_by_other_tunnel(const fastp2p_client *c, int skip_index, uint16_t port) {
     if (!c || !port)
         return 0;
-    if (c->public_port && port == c->public_port)
+    if ((c->public_port && port == c->public_port) || fp_peers_uses_port(c->peers, port))
         return 1;
     for (int i = 0; i < NT; ++i) {
         if (i == skip_index || !c->tunnels[i].state)
@@ -11592,6 +11606,23 @@ static uint16_t ipv6_udp_listener_port(const fastp2p_client *c, const tunnel *t)
     return c->public_port;
 }
 
+/* Marks a punch for sessions. The request carries the secret, because the
+ * proof at the end of the punch needs it before anything else can pass. */
+#define LINK_VERSION 1
+static void publish_link(const tunnel *t, json_object *j) {
+    if (!t->attempt)
+        return;
+    json_object *link = json_object_new_object();
+    op_ju(link, "version", LINK_VERSION);
+    op_ju(link, "connection", fp_attempt_connection(t->attempt));
+    if (t->initiator) {
+        char hex[FP_SESSION_SECRET * 2 + 1];
+        secret_to_hex(t->secret, hex);
+        op_js(link, "secret", hex);
+        OPENSSL_cleanse(hex, sizeof(hex));
+    }
+    json_object_object_add(j, "link", link);
+}
 static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
     uint64_t cur_now = now_arg ? now_arg : mono();
     tunnel *t = &c->tunnels[index];
@@ -11666,6 +11697,7 @@ static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
     }
     publish_priv_host_candidates(c, t, j);
+    publish_link(t, j);
     op_ju(j, "id", t->id);
     if (t->initiator) {
         /* A retry replaces only the unjoined leg of the same authenticated
@@ -17117,6 +17149,10 @@ static int app_tunnel(fastp2p_client *c, app *a, const char *peer, int transport
     a->synced = 0;
     t->keyed = 1;
     t->session_owner = 1;
+    if (a->engine && !(t->attempt = fp_attempt_new(c->peers, peer, t->id, t->secret, true, mono()))) {
+        close_tunnel(c, ti, "out of memory");
+        return -1;
+    }
     return ti;
 }
 static int relay_tunnel(fastp2p_client *c, app *a, const char *relay, const char *peer, int owner) {
@@ -19461,7 +19497,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                     t->tcp_predict_ready = 1;
                 if (udp_prepared &&
                     (t->state == T_UDP_DIRECT ||
-                     (t->state == T_QUIC && !t->server && t->udp_direct_port != 0) ||
+                     ((t->state == T_QUIC || t->state == T_PROOF) && !t->server && t->udp_direct_port != 0) ||
                      (t->udp_punch_role == UDP_PUNCH_SEND &&
                       (t->state == T_TIME || t->state == T_PUNCH))))
                     t->udp_punch_ready = 1;
@@ -19517,6 +19553,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                         discard_resume(c);
                         for (int k = 0; k < NT; ++k)
                             close_tunnel(c, k, NULL);
+                        fp_peers_end(c->peers, FASTP2P_EUNREACH, "this device got another name", c->last_rx);
                     }
                     strcpy(c->node, assigned);
                     c->node_id = op_node_id(c->node);
@@ -19667,6 +19704,24 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                     op_family_index(op_addr_family(&peer_ip)) == OP_FAM_V6 &&
                     !addr_is_unspecified(&peer_ip);
         int udp = !strcmp(mode, "udppunch") || !strcmp(mode, "udp4");
+        json_object *link = op_get(j, "link");
+        uint8_t link_secret[FP_SESSION_SECRET] = {0};
+        if (link && (op_integer(link, "version") != LINK_VERSION || strcmp(mode, "udppunch") ||
+                     secret_from_hex(op_string(link, "secret"), link_secret))) {
+            /* From a later engine. It learns our version from the answer. */
+            if (valid_node(from) && sender == op_node_id(from) && id) {
+                json_object *no = json_object_new_object(), *own = json_object_new_object();
+                op_js(no, "from", c->node);
+                op_ju(no, "id", id);
+                op_ju(no, "error", 1);
+                op_ju(own, "version", LINK_VERSION);
+                json_object_object_add(no, "link", own);
+                push(c, from, PUSH_CONNECT_REPLY, no);
+                json_object_put(no);
+            }
+            json_object_put(j);
+            return;
+        }
         if (valid_node(from) && sender == op_node_id(from) && id && tunnel_by_id(c, id) < 0 &&
             (v4_ok || v6_ok) &&
             (!strcmp(mode, "tcppunch") || !strcmp(mode, "tcp4") || !strcmp(mode, "intranet") ||
@@ -19685,7 +19740,8 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 for (int k = 0; k < NT; ++k) {
                     tunnel *ex = &c->tunnels[k];
                     if (!ex->state || ex->relay_wait || ex->relay_link >= 0 || ex->lan ||
-                        ex->peer_id != sender || ex->state == T_ACTIVE || ex->state == T_DIRECT)
+                        ex->peer_id != sender || ex->state == T_ACTIVE || ex->state == T_DIRECT ||
+                        (ex->transport == req_transport && !ex->attempt != !link))
                         continue;
                     if (ex->transport != req_transport) {
                         int ex_pre_underlay = ex->initiator &&
@@ -19726,9 +19782,15 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                              "superseding stale unestablished QUIC tunnel for incoming TCP punch");
                         continue;
                     }
+                    if (link && !ex->initiator) {
+                        close_tunnel(c, k, NULL); /* the peer began again */
+                        continue;
+                    }
                     if (!ex->initiator || !c->node_id || !sender || c->node_id == sender)
                         continue;
-                    if (ex->state != T_PROBE && ex->state != T_TCP_SAMPLE &&
+                    /* Two punches for one connection would make two of them, so
+                     * for sessions the rule holds until one has succeeded. */
+                    if (!link && ex->state != T_PROBE && ex->state != T_TCP_SAMPLE &&
                         ex->state != T_UDP_SAMPLE && ex->state != T_REPLY)
                         continue;
                     if (c->node_id > sender) {
@@ -19754,6 +19816,16 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 }
             }
             int ti = new_tunnel(c, from, id, req_transport, 0);
+            if (ti >= 0 && link) {
+                fp_attempt *attempt = fp_attempt_new(c->peers, from, id, link_secret, false, mono());
+                if (attempt) {
+                    c->tunnels[ti].attempt = attempt;
+                    fp_attempt_agree(attempt, op_integer(link, "connection"), mono());
+                } else {
+                    close_tunnel(c, ti, "out of memory");
+                    ti = -1;
+                }
+            }
             if (ti >= 0) {
                 tunnel *t = &c->tunnels[ti];
                 strcpy(t->mode, mode);
@@ -19897,6 +19969,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             }
         } else
             emit(c, FASTP2P_EVENT_ERROR, id, FASTP2P_EINVAL, "peer connection request rejected");
+        OPENSSL_cleanse(link_secret, sizeof(link_secret));
     } else if (main == 3 && sub == 2) {
         int ti = tunnel_by_id(c, op_integer(j, "id"));
         if (ti >= 0) {
@@ -19914,6 +19987,21 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                         !op_addr_from_text(&ip, peer_text6, (uint16_t)port6) &&
                         op_family_index(op_addr_family(&ip)) == OP_FAM_V6 &&
                         !addr_is_unspecified(&ip);
+            json_object *link = op_get(j, "link");
+            if (t->attempt && t->state == T_REPLY && sender == t->peer_id) {
+                if (!link || op_integer(link, "version") != LINK_VERSION) {
+                    char peer[32];
+                    copy_string(peer, sizeof(peer), t->peer);
+                    close_tunnel(c, ti, "the peer runs another version of the engine");
+                    fp_hub_fail(c->hub, peer, FASTP2P_EUNSUPPORTED,
+                                link && op_integer(link, "version") > LINK_VERSION ? "update this device"
+                                                                                   : "update the peer device");
+                    json_object_put(j);
+                    return;
+                }
+                if (!op_integer(j, "error"))
+                    fp_attempt_agree(t->attempt, op_integer(link, "connection"), mono());
+            }
             if (t->state == T_REPLY && sender == t->peer_id &&
                 !strcmp(t->peer, op_string(j, "from")) && !op_integer(j, "error") &&
                 (v4_ok || v6_ok)) {
@@ -23870,6 +23958,17 @@ static void udp_path_retry(tunnel *t, udp_path *paths, unsigned count, uint16_t 
         ++p->retries;
     }
 }
+/* Hand t->fd to the attempt, which proves the address. */
+static void prove_address(fastp2p_client *c, int ti, const op_addr *to, uint64_t now) {
+    tunnel *t = &c->tunnels[ti];
+    op_socket fd = t->fd;
+    t->fd = -1;
+    t->way = fp_attempt_dial(t->attempt, fd, op_family_index(op_addr_family(to)), to,
+                             t->lan || op_addr_private(to), now);
+    t->state = T_PROOF;
+    if (!t->way)
+        close_tunnel(c, ti, "peer address cannot be used");
+}
 static void udp_punch_commit(fastp2p_client *c, int ti, unsigned slot, const op_addr *from,
                              json_object *message, uint64_t now) {
     tunnel *t = &c->tunnels[ti];
@@ -23904,6 +24003,11 @@ static void udp_punch_commit(fastp2p_client *c, int ti, unsigned slot, const op_
     if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
         t->family == OP_FAM_V4 && t->udp_punch_kind == 1)
         c->udp_easy_fail_streak = 0;
+    if (t->attempt) {
+        t->udp_punch_ack_until = 0; /* the proofs tell the peer as well */
+        prove_address(c, ti, from, now);
+        return;
+    }
     start_underlay(c, ti);
 }
 static int udp_pba_is_compact(uint16_t lo, uint16_t hi);
@@ -23988,6 +24092,13 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
                     return;
                 }
                 continue;
+            }
+            if (t->attempt && fp_attempt_match(t->attempt, data, (size_t)n)) {
+                blade_affinity_note(c, t->peer_id, &from, now);
+                udp_punch_commit(c, ti, slot, &from, message, now);
+                if (t->state == T_PROOF)
+                    fp_attempt_packet(t->attempt, t->way, &from, data, (size_t)n, now);
+                return;
             }
             if (t->transport == FASTP2P_TRANSPORT_QUIC && t->server && n >= 1200 && (data[0] & 0x80) &&
                 opq_is_initial(data, (size_t)n) && udp_peer_addr_matches(t, &from, &peer)) {
@@ -26165,7 +26276,8 @@ static void tick_cgn_sidecar(fastp2p_client *c, int ti, uint64_t now) {
     if (!t->state || t->state == T_ACTIVE)
         return;
     if (t->transport == FASTP2P_TRANSPORT_QUIC) {
-        if (t->priv_sidecar_mode && !t->server && t->cgn_quic && !opq_ready(t->cgn_quic) &&
+        if (t->priv_sidecar_mode && !t->server &&
+            (t->side_way || (t->cgn_quic && !opq_ready(t->cgn_quic))) &&
             t->peer_priv_count > 1u && !t->peer_priv_learned_ep.len &&
             t->priv_sidecar_step_at && now >= t->priv_sidecar_step_at) {
             uint8_t next_idx = (uint8_t)((t->priv_sidecar_idx + 1u) % t->peer_priv_count);
@@ -26174,14 +26286,19 @@ static void tick_cgn_sidecar(fastp2p_client *c, int ti, uint64_t now) {
             t->priv_sidecar_idx = next_idx;
             t->cgn_sidecar_due_at = now;
         }
-        if (!t->cgn_quic && t->cgn_udp_sidecar_fd < 0 && t->cgn_sidecar_due_at &&
+        if (!t->cgn_quic && !t->side_way && t->cgn_udp_sidecar_fd < 0 && t->cgn_sidecar_due_at &&
             now >= t->cgn_sidecar_due_at) {
             t->cgn_sidecar_due_at = 0;
             op_addr cgn_ep;
             if (sidecar_target_endpoint(t, &cgn_ep)) {
                 op_socket sfd = open_sidecar_socket(c, t, 1, &cgn_ep);
                 if (sfd >= 0) {
-                    if (!t->server) {
+                    if (!t->server && t->attempt) {
+                        t->side_way = fp_attempt_dial(t->attempt, sfd, OP_FAM_V4, &cgn_ep,
+                                                      t->priv_sidecar_mode, now);
+                        if (t->priv_sidecar_mode && t->peer_priv_count > 1u)
+                            t->priv_sidecar_step_at = now + 500 * MS;
+                    } else if (!t->server) {
                         uint8_t id8[OPQ_DIRECT_ID_LEN];
                         op_put64(id8, t->id);
                         opq *sq = opq_dial_listener(sfd, &cgn_ep.u.sa, cgn_ep.len, id8, c->tls_host);
@@ -26200,7 +26317,7 @@ static void tick_cgn_sidecar(fastp2p_client *c, int ti, uint64_t now) {
                 }
             }
         }
-        if (t->server && !t->cgn_quic && t->cgn_udp_sidecar_fd >= 0) {
+        if (t->server && !t->cgn_quic && !t->side_way && t->cgn_udp_sidecar_fd >= 0) {
             if (now >= t->cgn_udp_next_tx_at) {
                 json_object *ping = json_object_new_object();
                 op_ju(ping, "id", t->id);
@@ -26233,6 +26350,15 @@ static void tick_cgn_sidecar(fastp2p_client *c, int ti, uint64_t now) {
                 op_addr_normalize(&from);
                 uint8_t id8[OPQ_DIRECT_ID_LEN];
                 int addr_ok = t->priv_sidecar_mode ? op_addr_private(&from) : cgnat_addr_v4(&from);
+                if (t->attempt) {
+                    if (!fp_attempt_match(t->attempt, pkt, (size_t)n))
+                        continue;
+                    t->side_way = fp_attempt_dial(t->attempt, t->cgn_udp_sidecar_fd, OP_FAM_V4, &from,
+                                                  op_addr_private(&from), now);
+                    t->cgn_udp_sidecar_fd = -1;
+                    fp_attempt_packet(t->attempt, t->side_way, &from, pkt, (size_t)n, now);
+                    break;
+                }
                 if (!addr_ok || !opq_initial_tunnel_id(pkt, (size_t)n, id8) ||
                     op_u64(id8) != t->id)
                     continue;
@@ -26461,6 +26587,7 @@ static void direct_timeout(fastp2p_client *c, const tunnel *t, uint64_t now) {
     }
 }
 
+static void link_found(fastp2p_client *c, int ti, uint64_t now);
 static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     if (c->tunnels[ti].mux.drain_until) {
         mux_drain_old(c, ti, now);
@@ -27331,6 +27458,10 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             return;
         }
     }
+    if (t->attempt && fp_attempt_result(t->attempt)) {
+        link_found(c, ti, now);
+        return;
+    }
     if (t->state == T_UDP_SAMPLE) {
         udp_blade_sample_tick(c, ti, now);
         return;
@@ -27347,9 +27478,13 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             !strcmp(t->mode, "udppunch") &&
             !(t->family == OP_FAM_V6 && t->udp_reverse6_supported && !t->udp_reverse6_retry) &&
             (t->state == T_UDP_DIRECT ||
-             (t->state == T_QUIC && !t->server && t->udp_direct_port != 0 &&
+             ((t->state == T_QUIC || t->state == T_PROOF) && !t->server && t->udp_direct_port != 0 &&
               (!t->quic || !opq_ready(t->quic))))) {
             int f = t->family >= 0 && t->family < OP_FAM_COUNT ? t->family : OP_FAM_V4;
+            if (t->state == T_PROOF) {
+                t->fd = fp_attempt_undial(t->attempt, t->way);
+                t->way = 0;
+            }
             if (t->quic) {
                 opq_free(t->quic);
                 t->quic = NULL;
@@ -27400,7 +27535,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
             snprintf(c->udp_heavy_spray_peer, sizeof(c->udp_heavy_spray_peer), "%s", t->peer);
         }
         if (!t->lan && !t->relay_wait && t->transport == FASTP2P_TRANSPORT_QUIC &&
-            t->state == T_QUIC && !strcmp(t->mode, "udppunch") && (!t->quic || !opq_ready(t->quic)))
+            (t->state == T_QUIC || t->state == T_PROOF) && !strcmp(t->mode, "udppunch") &&
+            (!t->quic || !opq_ready(t->quic)))
             note_peer_udp_s17_timeout(c, t, now);
         direct_timeout(c, t, now);
         char why[160];
@@ -27480,7 +27616,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 return;
             }
             if (!t->lan && !t->relay_wait && f == OP_FAM_V4 && t->same_cgn_pool &&
-                t->peer_cgn_wan_port && t->peer_cgn_wan_ip[0] && !t->cgn_quic &&
+                t->peer_cgn_wan_port && t->peer_cgn_wan_ip[0] && !t->cgn_quic && !t->side_way &&
                 t->cgn_udp_sidecar_fd < 0 && !t->cgn_sidecar_due_at &&
                 fastp2p_env_enabled("FASTP2P_CGN_SIDECAR", 1)) {
                 t->cgn_sidecar_due_at = now + 50 * MS;
@@ -27490,16 +27626,23 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 uint8_t id[OPQ_DIRECT_ID_LEN];
                 op_put64(id, t->id);
                 op_addr_set_port(&t->peer_addr, t->udp_direct_port);
-                t->quic = opq_dial_listener(t->fd, &t->peer_addr.u.sa, t->peer_addr.len, id, c->tls_host);
-                t->state = T_QUIC;
-                node_event(c, t, 0, FP_NR_QUIC, NULL);
+                if (t->attempt) {
+                    op_addr to = t->peer_addr;
+                    prove_address(c, ti, &to, now);
+                    if (!t->state)
+                        return;
+                } else {
+                    t->quic = opq_dial_listener(t->fd, &t->peer_addr.u.sa, t->peer_addr.len, id, c->tls_host);
+                    t->state = T_QUIC;
+                    node_event(c, t, 0, FP_NR_QUIC, NULL);
+                }
                 int fast_lan_xsub = t->lan && t->lan_cross_subnet &&
                                     fastp2p_env_enabled("FASTP2P_LAN_FAST_FAIL", 1);
                 t->deadline = now + (t->lan ? (t->lan_cross_subnet
                                                    ? (fast_lan_xsub ? 350 * MS : 800 * MS)
                                                    : 1500 * MS)
                                             : UDP_DIRECT_WAIT);
-                if (!t->quic || tframe(t, TUN_HELLO, id, sizeof(id))) {
+                if (!t->attempt && (!t->quic || tframe(t, TUN_HELLO, id, sizeof(id)))) {
                     close_tunnel(c, ti, "UDP peer listener dial could not start");
                     return;
                 }
@@ -27666,7 +27809,6 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     accept_punch(c, ti);
     if (t->quic) {
         (void)tunnel_quic_feed_tx(t);
-        service_sessions(c, t, now);
         if (opq_step(t->quic)) {
             close_tunnel(c, ti, opq_error(t->quic));
             return;
@@ -27789,9 +27931,6 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 t->cert_sent = 1;
         }
         size_t fed = tunnel_quic_feed_tx(t);
-        /* Answer what just arrived in this step, not in the next one. */
-        if (service_sessions(c, t, now))
-            ++fed;
         if (fed > 0 || opq_dgram_queued(t->quic) > 0) {
             if (opq_flush_tx(t->quic)) {
                 close_tunnel(c, ti, opq_error(t->quic));
@@ -27849,7 +27988,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     if (t->state && t->state != T_ACTIVE) {
         read_alternate(c, ti);
         if (t->state && t->state != T_ACTIVE &&
-            (t->cgn_sidecar_due_at || t->cgn_quic || t->cgn_udp_sidecar_fd >= 0 ||
+            (t->cgn_sidecar_due_at || t->cgn_quic || t->side_way || t->cgn_udp_sidecar_fd >= 0 ||
              (t->cgn_sidecar_state && t->cgn_sidecar_fd >= 0)))
             tick_cgn_sidecar(c, ti, now);
     }
@@ -27929,26 +28068,55 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         }
     }
 }
-static void release_engine_rule(fastp2p_client *c, app *a, uint64_t now) {
+static void release_engine_rule(fastp2p_client *c, app *a) {
     int ti = a->tunnel_index;
-    memset(a, 0, sizeof(*a));
-    a->fd = -1;
-    a->tunnel_index = -1;
-    if (ti < 0 || !c->tunnels[ti].state || tunnel_has_users(c, ti))
-        return;
-    if (c->tunnels[ti].state != T_ACTIVE) {
+    *a = (app){.fd = -1, .tunnel_index = -1};
+    if (ti >= 0)
         close_tunnel(c, ti, NULL);
-    } else if (!c->tunnels[ti].detached_at) {
-        c->tunnels[ti].detached_at = now;
-        c->tunnels[ti].release_sent = 0;
-        c->tunnels[ti].released = 0;
-    }
 }
-/* Keep one direct QUIC rule per peer that sessions wait for or use. The
- * ordinary rule scheduler does the punching, retries and tunnel reuse. */
+/* A punch for sessions is over. peers.c has what it found, or knows that its
+ * connection ended meanwhile, and then the next one makes another. */
+static void link_found(fastp2p_client *c, int ti, uint64_t now) {
+    tunnel *t = &c->tunnels[ti];
+    fp_attempt *attempt = t->attempt;
+    if (fp_attempt_result(attempt) < 0) {
+        close_tunnel(c, ti, "the connection ended during the punch");
+        return;
+    }
+    if (!t->lan)
+        clear_peer_udp_s17(c, t);
+    mapping_retry(c, t, now, -1);
+    int f = t->family >= 0 && t->family < OP_FAM_COUNT ? t->family : OP_FAM_V4;
+    /* The punch may have borrowed the listening socket. Closing the tunnel
+     * would bind a second one to that port, and it would take the packets. */
+    op_socket shared = fp_attempt_leave(attempt, c->udp_listener[f] < 0 ? (uint16_t)c->public_port : 0, f, now);
+    if (shared >= 0)
+        c->udp_listener[f] = shared;
+    t->attempt = NULL;
+    t->way = t->side_way = 0;
+    for (int i = 0; i < NA; ++i)
+        if (c->apps[i].used && c->apps[i].engine && c->apps[i].tunnel_index == ti)
+            c->apps[i] = (app){.fd = -1, .tunnel_index = -1};
+    close_tunnel(c, ti, NULL);
+}
+/* One rule per peer that sessions wait for, until there is a connection. The
+ * ordinary rule scheduler does the punching and the retries. */
 static void tick_sessions(fastp2p_client *c, uint64_t now) {
     char peer[32];
     fp_hub_service(c->hub, now);
+    for (int i = 0; i < NA; ++i) {
+        app *a = &c->apps[i];
+        if (!a->used || !a->engine)
+            continue;
+        bool connected = fp_peers_connected(c->peers, a->peer, now);
+        if (!connected && fp_hub_waits(c->hub, a->peer))
+            a->engine_idle = 0;
+        else if (!a->engine_idle)
+            a->engine_idle = now;
+        /* The application may ask again at once. */
+        if (connected || (a->engine_idle && now - a->engine_idle >= 30 * NS))
+            release_engine_rule(c, a);
+    }
     for (unsigned cursor = 0; fp_hub_wanted(c->hub, &cursor, peer);) {
         app *a = NULL, *empty = NULL;
         if (!valid_node(peer) || !strcmp(peer, c->node)) {
@@ -27956,6 +28124,8 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
             cursor = 0;
             continue;
         }
+        if (fp_peers_connected(c->peers, peer, now))
+            continue;
         for (int i = 0; i < NA; ++i) {
             if (!c->apps[i].used) {
                 empty = empty ? empty : &c->apps[i];
@@ -27979,31 +28149,6 @@ static void tick_sessions(fastp2p_client *c, uint64_t now) {
             cursor = 0;
         }
     }
-    for (int i = 0; i < NA; ++i) {
-        app *a = &c->apps[i];
-        if (!a->used || !a->engine)
-            continue;
-        if (fp_hub_uses(c->hub, a->peer))
-            a->engine_idle = 0;
-        else if (!a->engine_idle)
-            a->engine_idle = now;
-        else if (now - a->engine_idle >= 30 * NS)
-            release_engine_rule(c, a, now);
-    }
-}
-/* The certificate is checked before the link exists, and the peer can open
- * no session stream until then. True if there is something to flush. */
-static bool service_sessions(fastp2p_client *c, tunnel *t, uint64_t now) {
-    if (!t->sessions) {
-        if (!mux_direct(t) || !opq_ready(t->quic))
-            return false;
-        t->sessions = fp_link_new(c->hub, t->quic, c->node, t->peer, t->server);
-        if (!t->sessions)
-            return false;
-    }
-    fp_link_service(t->sessions, t->lan || op_addr_private(&t->peer_addr) ? FASTP2P_PATH_LAN
-                                                                          : FASTP2P_PATH_DIRECT, 0, now);
-    return fp_link_busy(t->sessions);
 }
 static void flush_dirty_tunnels(fastp2p_client *c) {
     c->tunnel_dirty_tx = 0;
@@ -28178,7 +28323,7 @@ static void tick_accept(fastp2p_client *c, uint64_t now) {
 }
 static void dispatch_udp_listener(fastp2p_client *c, int family, const op_addr *peer,
                                    const uint8_t *packet, size_t length, uint64_t now) {
-    if (!length)
+    if (!length || fp_peers_packet(c->peers, family, peer, packet, length, now))
         return;
     if (!(packet[0] & 0x40)) {
         int is_cgn = family == OP_FAM_V4 && cgnat_addr_v4(peer);
@@ -28195,7 +28340,7 @@ static void dispatch_udp_listener(fastp2p_client *c, int family, const op_addr *
                 tunnel *t = &c->tunnels[ti];
                 if (is_cgn && !t->server && t->transport == FASTP2P_TRANSPORT_QUIC &&
                     t->same_cgn_pool && t->state && t->state != T_ACTIVE &&
-                    !t->cgn_quic && t->cgn_udp_sidecar_fd < 0 &&
+                    !t->cgn_quic && !t->side_way && t->cgn_udp_sidecar_fd < 0 &&
                     fastp2p_env_enabled("FASTP2P_CGN_SIDECAR", 1)) {
                     op_addr_text(peer, t->peer_cgn_wan_ip, sizeof(t->peer_cgn_wan_ip));
                     t->peer_cgn_wan_port = op_addr_port(peer);
@@ -29973,7 +30118,7 @@ static uint64_t nat_discovery_patience(const fastp2p_client *c, int family) {
 }
 static int setting_up(const tunnel *t) {
     return t->state != T_FREE && t->state != T_ACTIVE && t->state != T_DIRECT &&
-           t->state != T_QUIC && t->state != T_HANDSHAKE;
+           t->state != T_QUIC && t->state != T_PROOF && t->state != T_HANDSHAKE;
 }
 static int nat_discovery_open(fastp2p_client *c, int family) {
     nat_discovery *n = &c->nat[family];
@@ -32070,6 +32215,13 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         free(c);
         return FASTP2P_ENOMEM;
     }
+    fp_peers_options peers = {.hub = c->hub, .self = c->node, .listeners = c->udp_listener, .note = peers_note, .user = c};
+    c->peers = fp_peers_new(&peers);
+    if (!c->peers) {
+        fp_hub_free(c->hub);
+        free(c);
+        return FASTP2P_ENOMEM;
+    }
     c->port = cfg->gateway_port ? cfg->gateway_port : 27183;
     c->public_port = c->requested_public_port = cfg->public_port;
     c->token = cfg->token;
@@ -32080,6 +32232,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     if (c->automatic_node) {
         unsigned char bytes[16];
         if (RAND_bytes(bytes, sizeof(bytes)) != 1) {
+            fp_peers_free(c->peers);
             fp_hub_free(c->hub);
             free(c);
             return FASTP2P_EIO;
@@ -35074,7 +35227,7 @@ static bool setup_yield(fastp2p_client *c, bool eligible, uint64_t elapsed) {
     for (int i = 0; i < NT; ++i) {
         int state = c->tunnels[i].state;
         if (state == T_PROBE || state == T_TCP_SAMPLE || state == T_UDP_SAMPLE ||
-            state == T_PUNCH || state == T_TCP_CONNECT || state == T_QUIC ||
+            state == T_PUNCH || state == T_TCP_CONNECT || state == T_QUIC || state == T_PROOF ||
             state == T_HANDSHAKE || state == T_REPLY)
             return true;
     }
@@ -35394,6 +35547,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         tick_socks(c, now);
         tick_overlays(c, now);
     }
+    fp_peers_service(c->peers, now);
     fp_hub_dispatch(c->hub);
     unsigned cap = mobile_wait(c, c->mobile.generation ? mono() : now, packets_before);
     if (wait_ms > cap)
@@ -35445,12 +35599,19 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             if (t->state == T_PUNCH ||
                 (t->state == T_UDP_SAMPLE && t->udp_sample.wave2_pending && !t->udp_sample.wave2_sent) ||
                 (t->state == T_TCP_CONNECT && (t->spray_until || t->spray_deferred || t->array_count)) ||
-                t->cgn_sidecar_due_at || t->cgn_quic || t->cgn_udp_sidecar_fd >= 0 ||
+                t->cgn_sidecar_due_at || t->cgn_quic || t->side_way || t->cgn_udp_sidecar_fd >= 0 ||
                 (t->cgn_sidecar_state && t->cgn_sidecar_fd >= 0)) {
                 wait_ms = 2;
                 break;
             }
         }
+    }
+    if (wait_ms) {
+        uint64_t cur = mono(), due = fp_peers_deadline(c->peers, cur);
+        if (due <= cur)
+            wait_ms = 0;
+        else if (due != UINT64_MAX && (due - cur + MS - 1) / MS < wait_ms)
+            wait_ms = (unsigned)((due - cur + MS - 1) / MS);
     }
     if (wait_ms && low_lat) {
         uint64_t cur = mono();
@@ -35510,6 +35671,10 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         for (unsigned i = 0; i < fp_site_mesh_count(c->site_mesh) && count < POLL_EXTRA_CAP; ++i)
             if (fp_site_waitfd(fp_site_mesh_at(c->site_mesh, i), &extra[count]))
                 ++count;
+        fp_peers_wait links[64];
+        for (unsigned i = 0, n = fp_peers_waits(c->peers, links, 64); i < n && count < POLL_EXTRA_CAP; ++i)
+            extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)links[i].fd,
+                .events = (short)((links[i].read ? CURL_WAIT_POLLIN : 0) | (links[i].write ? CURL_WAIT_POLLOUT : 0))};
         if (c->udp_pool_probe_fd >= 0 && count < POLL_EXTRA_CAP)
             extra[count++] = (struct curl_waitfd){.fd = (curl_socket_t)c->udp_pool_probe_fd,
                                                   .events = CURL_WAIT_POLLIN};
@@ -35763,6 +35928,7 @@ static int stop_transport(fastp2p_client *c, bool switching) {
     c->udp_filter = c->tcp_filter = (nat_filter){0};
     for (int i = 0; i < NT; ++i)
         close_tunnel(c, i, NULL);
+    fp_peers_end(c->peers, FASTP2P_ECLOSED, "engine stopped", mono());
     for (int i = 0; i < NO; ++i)
         if (c->overlays[i].used)
             close_overlay(c, i, 0);
@@ -35824,6 +35990,7 @@ void fastp2p_client_destroy(fastp2p_client *c) {
     if (!c || c->in_callback || c->stepping)
         return;
     fastp2p_client_stop(c);
+    fp_peers_free(c->peers);
     fp_hub_free(c->hub);
     EVP_PKEY_free(c->host_enroll_key);
 #ifndef _WIN32

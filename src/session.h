@@ -29,7 +29,8 @@ void fp_hub_service(fp_session_hub *, uint64_t now);
 void fp_hub_dispatch(fp_session_hub *);
 /* Next peer after *cursor that a session waits for and no link serves. */
 bool fp_hub_wanted(fp_session_hub *, unsigned *cursor, char peer[32]);
-bool fp_hub_uses(fp_session_hub *, const char *peer);
+/* Whether a session waits for a link to this peer. */
+bool fp_hub_waits(fp_session_hub *, const char *peer);
 void fp_hub_fail(fp_session_hub *, const char *peer, int code, const char *reason);
 
 /* q must be ready and its peer authenticated. Free the link before q.

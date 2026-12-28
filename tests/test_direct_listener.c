@@ -1444,7 +1444,82 @@ static void test_peer_presence(void) {
     free(c);
 }
 
+/* A punch for sessions that also tries the private address of the peer, as in
+ * two networks behind one router. Once at the listening port of the peer, once
+ * at the extra socket that the peer opened for it. */
+static void test_private_proof(void) {
+    op_ipv4_if ifs[OP_LOCAL_IPV4_MAX];
+    if (!op_local_private_ipv4s(ifs, OP_LOCAL_IPV4_MAX)) {
+        puts("no private address on this computer: private punches not tested");
+        return;
+    }
+    for (int extra = 0; extra < 2; ++extra) {
+        static const uint8_t secret[FP_SESSION_SECRET] = "for both ends";
+        static const char *const names[] = {"node-alpha", "node-bravo"};
+        fastp2p_client *c[2];
+        op_addr at;
+        for (int i = 0; i < 2; ++i) {
+            assert((c[i] = calloc(1, sizeof(*c[i]))));
+            c[i]->listener[0] = c[i]->listener[1] = c[i]->udp_listener[0] = c[i]->udp_listener[1] = -1;
+            strcpy(c[i]->node, names[i]);
+            assert((c[i]->hub = fp_hub_new(client_sdwan_wakeup, c[i])));
+            fp_peers_options o = {.hub = c[i]->hub, .self = c[i]->node, .listeners = c[i]->udp_listener};
+            assert((c[i]->peers = fp_peers_new(&o)));
+            tunnel *t = &c[i]->tunnels[0];
+            t->state = T_PUNCH;
+            t->id = 77;
+            t->transport = FASTP2P_TRANSPORT_QUIC;
+            t->initiator = !i;
+            t->server = i;
+            t->fd = t->cgn_sidecar_fd = t->cgn_udp_sidecar_fd = -1;
+            t->priv_sidecar_mode = 1;
+            assert((t->attempt = fp_attempt_new(c[i]->peers, names[!i], t->id, secret, !i, mono())));
+            fp_attempt_agree(t->attempt, 0, mono());
+        }
+        tunnel *a = &c[0]->tunnels[0], *b = &c[1]->tunnels[0];
+        op_socket fd = socket_bound(1, NULL, 0, BIND_DEFAULT);
+        assert(fd >= 0 && !op_addr_socketname(fd, &at));
+        if (extra)
+            b->cgn_udp_sidecar_fd = fd;
+        else
+            c[1]->udp_listener[OP_FAM_V4] = fd;
+        a->peer_priv_addrs[0].u.in.sin_family = AF_INET;
+        a->peer_priv_addrs[0].u.in.sin_addr.s_addr = htonl(ifs[0].addr);
+        a->peer_priv_addrs[0].len = sizeof(at.u.in);
+        a->peer_priv_count = 1;
+        a->peer_priv_listen_port = op_addr_port(&at);
+        a->cgn_sidecar_due_at = 1;
+        for (uint64_t end = mono() + 3 * NS; mono() < end &&
+             (fp_attempt_result(a->attempt) != 1 || fp_attempt_result(b->attempt) != 1); op_sleep_ms(2)) {
+            uint8_t data[2048];
+            op_addr from = {.len = sizeof(from.u.storage)};
+            op_ssize n;
+            tick_cgn_sidecar(c[0], 0, mono());
+            assert(a->side_way);
+            tick_cgn_sidecar(c[1], 0, mono());
+            while (!extra && (n = op_recvfrom(fd, data, sizeof(data), MSG_DONTWAIT, &from.u.sa, &from.len)) > 0)
+                dispatch_udp_listener(c[1], OP_FAM_V4, &from, data, (size_t)n, mono());
+            fp_peers_service(c[0]->peers, mono());
+            fp_peers_service(c[1]->peers, mono());
+        }
+        assert(fp_attempt_result(a->attempt) == 1 && fp_attempt_result(b->attempt) == 1);
+        assert(!b->side_way == !extra && b->cgn_udp_sidecar_fd == -1);
+        /* The listening socket is in use: no new punch may borrow it. */
+        assert(udp_listener_shared_busy(c[1], -1, OP_FAM_V4) == !extra);
+        for (int i = 0; i < 2; ++i) {
+            tunnel *t = &c[i]->tunnels[0];
+            close_cgn_sidecar(t);
+            fp_attempt_free(t->attempt);
+            fp_peers_free(c[i]->peers);
+            fp_hub_free(c[i]->hub);
+            if (c[i]->udp_listener[OP_FAM_V4] >= 0)
+                op_close(c[i]->udp_listener[OP_FAM_V4]);
+            free(c[i]);
+        }
+    }
+}
 int main(void) {
+    test_private_proof();
     test_peer_presence();
     test_update_handler();
     test_gateway_stream_recovery();

@@ -812,7 +812,9 @@ static void refused(int middle) {
     B.e.only = middle ? RELAY : 0;
     B.e.fresh = middle ? RELAY : DIRECT;
     A.e.fresh = DIRECT;
-    WAIT(A.e.ended && B.e.ended, 9000);
+    /* If one end notices first, its goodbye does not pass the middle. The
+     * other then waits until the connection should have been set up. */
+    WAIT(A.e.ended && B.e.ended, 12000);
     printf("  %s: \"%s\" and \"%s\"\n", middle ? "middle" : "other secret", A.e.why, B.e.why);
     CHECK(A.e.code == FASTP2P_EKEY || B.e.code == FASTP2P_EKEY);
     CHECK(state(sa) == FASTP2P_SESSION_CLOSED && info(sa).close_code == FASTP2P_EKEY);
@@ -849,15 +851,19 @@ static void flapping(void) {
     begin(DIRECT);
     nap(1000), mark(), nap(1000), report("steady, 2% loss");
     uint64_t gap = 0;
-    int moved = 0;
+    int moved = 0, again = 0;
     for (int i = 0; i < 30; ++i) {
+        /* The check of a path has few packets, and all can get lost. The
+         * policy would then try again later. */
         int ok = switch_to(i & 1 ? DIRECT : RELAY);
+        if (!ok)
+            ++again, ok = switch_to(i & 1 ? DIRECT : RELAY);
         moved += ok;
         nap(300);
         gap = input_rx.gap > gap ? input_rx.gap : gap;
     }
     printf("  %d of 30 moves completed, longest input gap %.0f ms\n", moved, (double)gap / 1e3);
-    CHECK(moved == 30);
+    CHECK(moved == 30 && again <= 5);
     nap(1000), mark(), nap(1000), report("steady, 2% loss");
     done();
 }

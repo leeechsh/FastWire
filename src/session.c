@@ -1341,13 +1341,12 @@ bool fp_hub_wanted(fp_session_hub *h, unsigned *cursor, char peer[32]) {
     unlock(&h->lock);
     return found;
 }
-bool fp_hub_uses(fp_session_hub *h, const char *peer) {
-    bool uses = false;
-    lock(&h->lock);
-    for (session *s = h->sessions; s && !uses; s = s->next)
-        uses = (s->link || s->state != FASTP2P_SESSION_CLOSED) && !strcmp(s->peer, peer);
-    unlock(&h->lock);
-    return uses;
+bool fp_hub_waits(fp_session_hub *h, const char *peer) {
+    char name[32];
+    bool waits = false;
+    for (unsigned cursor = 0; !waits && fp_hub_wanted(h, &cursor, name);)
+        waits = !strcmp(name, peer);
+    return waits;
 }
 void fp_hub_fail(fp_session_hub *h, const char *peer, int code, const char *reason) {
     lock(&h->lock);

@@ -92,7 +92,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  core/pathset/fp_pathset.c src/conn.c
+  core/pathset/fp_pathset.c src/proof.c src/peers.c src/conn.c
   src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/ip_port.c src/sdwan.c src/firewall.c src/app_access.c src/app_packet.c)
 if(WIN32)
@@ -203,6 +203,14 @@ if(FASTWIRE_TESTS AND NOT ANDROID)
       add_test(NAME conn-${case} COMMAND test-conn ${case})
       set_tests_properties(conn-${case} PROPERTIES TIMEOUT 60)
     endforeach()
+    # Punch proofs, and what follows a punch, over real sockets.
+    add_executable(test-punch tests/test_punch.c src/proof.c src/peers.c src/conn.c src/session.c src/session_key.c
+                   src/secure.c src/wire.c core/pathset/fp_pathset.c)
+    target_compile_definitions(test-punch PRIVATE FASTP2P_STATIC)
+    target_link_libraries(test-punch PRIVATE fastp2p_quic ${FASTP2P_JSON_TARGET} Threads::Threads)
+    target_include_directories(test-punch PRIVATE include src common core/pathset)
+    add_test(NAME punch COMMAND test-punch)
+    set_tests_properties(punch PROPERTIES TIMEOUT 60)
   endif()
   # The subnet proxy packet engine is portable, even without a Wintun adapter.
   add_executable(test-sdwan-proxy tests/test_sdwan_proxy.c src/sdwan_proxy_core.c)
@@ -243,7 +251,8 @@ if(FASTWIRE_TESTS AND FASTP2P_BUILD_ENGINE AND UNIX AND NOT ANDROID AND NOT CMAK
   add_executable(test-e2e tests/test_e2e.c)
   target_link_libraries(test-e2e PRIVATE fastp2p Threads::Threads)
   add_test(NAME e2e COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e>)
-  set_tests_properties(e2e PROPERTIES TIMEOUT 240)
+  add_test(NAME e2e-sessions COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.py" $<TARGET_FILE:test-e2e> sessions)
+  set_tests_properties(e2e e2e-sessions PROPERTIES TIMEOUT 240 RESOURCE_LOCK probe-ports)
   add_test(NAME public-api COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_api.py")
   if(APPLE)
     add_executable(test-macos-underlay tests/test_macos_underlay.c)

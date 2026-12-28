@@ -124,10 +124,14 @@ class Probes:
 
 
 class Gateway:
-    """Answers on 127.0.0.1 until stop(). `online` holds the signed-in clients."""
+    """Answers on 127.0.0.1 until stop(). `online` holds the signed-in clients.
+
+    edit(sub, body) may change a punch message, like a peer or a network that
+    differs from this computer. None drops it."""
 
     def __init__(self, key, cert, token, port=0):
         self.token, self.online, self.signed_in = token, {}, 0
+        self.edit = lambda sub, body: body
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
         self.listener = socket.create_server(("127.0.0.1", port))
@@ -214,6 +218,11 @@ class Gateway:
             source, target = ROUTE.unpack_from(body)
             if source != node_id(client.name):
                 raise ValueError("forged sender")
+            if sub in (1, 2):
+                changed = self.edit(sub, json.loads(body[ROUTE.size:]))
+                if changed is None:
+                    return
+                body = body[:ROUTE.size] + json.dumps(changed, separators=(",", ":")).encode()
             for peer in list(self.online.values()):
                 if node_id(peer.name) == target:
                     peer.send(3, sub, body)
