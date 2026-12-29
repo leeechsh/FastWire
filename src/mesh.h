@@ -6,7 +6,8 @@
 /* The virtual network, one of the services of a link. It takes IP packets of
  * this host to the member that owns the destination, and those of the members
  * to this host. Who owns what is in the configuration. That a member is who it
- * claims to be is proven by the link. Links are made when a packet needs one.
+ * claims to be is proven by the link. Links are made at once and
+ * kept, or when a packet needs one if the network is OnDemand.
  *
  * Network devices, system routes and DNS are not its business. All functions
  * belong to the owner thread. Times are monotonic ns. */
@@ -39,6 +40,7 @@ bool fp_mesh_more(const fp_mesh *);
 typedef struct {
     fp_route_kind kind; /* FP_ROUTE_NONE: no link */
     bool waiting;       /* for a link */
+    bool kept;          /* it is to have one all the time */
     uint64_t rtt;       /* ns, 0: not known */
     const fp_route_stats *traffic;
     const char *failure; /* the last one, or NULL */

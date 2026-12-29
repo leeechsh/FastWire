@@ -67,6 +67,7 @@ struct member {
     member *next;
     char name[32];
     bool listed, keep;
+    bool rests; /* the peer left a link that we would keep: it wants none until there is something to send */
     queue q;
     part *part;
     uint64_t retry_at, pause, wake_until;
@@ -85,7 +86,7 @@ struct part {
     fp_link *link;
     member *member; /* NULL: not one of ours */
     bool recovering;
-    uint64_t opened, used, sent;
+    uint64_t opened, used, sent, nudged;
     piece *pieces;
     uint16_t number;
     /* What the last pick made. */
@@ -273,7 +274,13 @@ static member *member_find(const fp_mesh *m, const char *name) {
     return e;
 }
 static bool strict(const fp_mesh *m) { return m->net && m->net->no_relay; }
-static bool wants(const member *e, uint64_t now) { return !queue_empty(&e->q) || e->keep || now < e->wake_until; }
+static bool sends(const member *e, uint64_t now) { return !queue_empty(&e->q) || now < e->wake_until; }
+static bool keeps(const member *e) { return e->keep && !e->rests; }
+static bool wants(const member *e, uint64_t now) { return sends(e, now) || keeps(e); }
+/* Something went over it lately, or is about to. */
+static bool lively(const part *p, uint64_t now) {
+    return (p->member && p->member->part == p && sends(p->member, now)) || since(p->used, now) < MESH_LINGER;
+}
 /* Its packets may go now. */
 static bool allowed(const fp_mesh *m, const part *p) {
     return !(strict(m) && fp_link_path(p->link, NULL) == FASTP2P_PATH_SITE_RELAY);
@@ -333,6 +340,10 @@ void fp_mesh_apply(fp_mesh *m, fp_sdwan *net) {
         e->listed = true;
         m->members[i] = e;
     }
+    /* A path that was hard to find is not given up. In a star only the center counts. */
+    for (unsigned i = 0; net && !net->on_demand && i < net->peer_count; ++i)
+        if (m->members[i] && hop(m, (int)i) == (int)i)
+            m->members[i]->keep = true;
     /* Names are looked up while it is offline too: only the link can tell when
      * the system may use this server. */
     if (net && net->dns && !net->ignore_dns && !net->dns_skipped_local) {
@@ -381,8 +392,10 @@ int fp_mesh_wake(fp_mesh *m, const char *peer, uint64_t now) {
 }
 void fp_mesh_online(fp_mesh *m, const char *peer) {
     member *e = m ? member_find(m, peer) : NULL;
-    if (e)
+    if (e) {
         e->retry_at = e->pause = 0;
+        e->rests = false;
+    }
 }
 void fp_mesh_step(fp_mesh *m, uint64_t now) {
     if (!m)
@@ -426,6 +439,7 @@ bool fp_mesh_get(const fp_mesh *m, unsigned peer, fp_mesh_status *s, uint64_t no
     if (!e)
         return false;
     s->waiting = !carried(m, e) && now >= e->retry_at && wants(e, now);
+    s->kept = keeps(e);
     s->traffic = &e->traffic;
     s->failure = e->failure;
     s->failure_at = e->failure_at;
@@ -496,6 +510,11 @@ static void on_datagram(void *user, const uint8_t *data, size_t size) {
     uint64_t now = op_monotonic_ns();
     bool split = data[0] == SPLIT;
     uint16_t number = 0;
+    if (size == 1) { /* the peer keeps the link. A phone does not follow */
+        if (!p->mesh->net->on_demand)
+            p->nudged = now;
+        return;
+    }
     p->used = now;
     if (split) {
         size_t tail = size >= SPLIT_HEAD ? get16(data + 3) : SIZE_MAX;
@@ -584,7 +603,7 @@ static int on_pick(void *user, fp_level level, opq_item *item, size_t max) {
     p->whole = p->begun = 0;
     size_t size = 1;
     if (!q->next) {
-        if (!e->keep || since(p->sent, now) < NUDGE)
+        if (!keeps(e) || since(p->sent, now) < NUDGE)
             return 0;
         p->out[0] = WHOLE;
     } else {
@@ -666,7 +685,12 @@ static unsigned on_relay(void *user, const char *name) {
     uint64_t now = op_monotonic_ns();
     if (!e || !(wants(e, now) || (e->part && since(e->part->used, now) < MESH_LINGER)))
         return 0;
-    return strict(m) ? FP_RELAY_WAITS : FP_RELAY_ALLOWED;
+    if (strict(m))
+        return FP_RELAY_WAITS;
+    /* While nothing is sent a direct path needs no relay beside it. */
+    return e->part && !e->part->recovering && !lively(e->part, now) &&
+                   fp_link_path(e->part->link, NULL) != FASTP2P_PATH_SITE_RELAY
+               ? FP_RELAY_WAITS : FP_RELAY_ALLOWED;
 }
 static unsigned on_known(void *user, const char *name, const uint8_t key[32]) {
     const member *e = member_find(user, name);
@@ -682,7 +706,7 @@ static void on_fail(void *user, const char *name, int code, const char *reason) 
     e->pause = !e->pause ? PAUSE_MIN : 2 * e->pause < PAUSE_MAX ? 2 * e->pause : PAUSE_MAX;
     e->retry_at = now + e->pause;
     e->wake_until = 0;
-    failed(e, code == FASTP2P_EUNREACH ? "offline" : "closed", now);
+    failed(e, code == FASTP2P_EUNREACH ? "offline" : code == FASTP2P_EUNSUPPORTED ? "version" : "closed", now);
     lost(m, queue_clear(&e->q), reason);
 }
 /* A member got a link or lost it: worth telling at once. */
@@ -698,12 +722,13 @@ static void *on_attach(void *user, fp_link *link, unsigned index) {
         return NULL;
     p->mesh = m;
     p->link = link;
-    p->opened = p->used = p->sent = op_monotonic_ns();
+    p->opened = p->used = p->sent = p->nudged = op_monotonic_ns();
     p->next = m->parts;
     m->parts = p;
     if ((p->member = member_find(m, fp_link_peer(link)))) {
         p->member->part = p;
         p->member->retry_at = p->member->pause = 0;
+        p->member->rests = false;
         changed(m);
     }
     return p;
@@ -726,17 +751,21 @@ static void on_detach(void *user, int code, const char *reason) {
         e->q.done = 0;
         changed(m);
         /* A link that rested is not missed. */
-        if (code != FASTP2P_ECLOSED)
+        if (code == FASTP2P_ECLOSED)
+            e->rests = true;
+        else
             failed(e, code == FASTP2P_EUNREACH ? "heartbeat" : "closed", op_monotonic_ns());
     }
     free(p->pieces);
     free(p);
 }
-static bool on_busy(void *user, uint64_t *grace, uint64_t now) {
+static fp_use on_busy(void *user, uint64_t *grace, uint64_t now) {
     const part *p = user;
     bool open = p->member && p->member->part == p && wants(p->member, now);
     *grace = open || since(p->used, now) < LINGER_GRACE ? GRACE : LINGER_GRACE;
-    return open || (p->member && !p->recovering && since(p->used, now) < MESH_LINGER);
+    if (!open && (!p->member || p->recovering || since(p->used, now) >= MESH_LINGER))
+        return p->member && since(p->nudged, now) < MESH_LINGER ? FP_USE_KEPT : FP_USE_NONE;
+    return lively(p, now) ? FP_USE_ACTIVE : FP_USE_KEPT;
 }
 static void on_recover(void *user, bool recovering, uint64_t silent, uint64_t now) {
     (void)silent;

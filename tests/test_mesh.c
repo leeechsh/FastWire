@@ -42,6 +42,7 @@ typedef struct {
     uint32_t next;
     uint64_t answered;
 } end;
+static int on_demand = 1;
 static end A, B; /* A is the QUIC client, side 0 */
 fp_session_hub *fp_client_hub(fastp2p_client *c) { (void)c; return NULL; } /* there are no sessions here */
 
@@ -183,6 +184,10 @@ static void *end_run(void *arg) {
         char peer[32];
         end *other = e == &A ? &B : &A;
         for (unsigned cursor = 0; e == &A && fp_services_wanted(&e->services, &cursor, peer);) {
+            if (!on_demand && !strcmp(peer, "node-cccc")) { /* there is none */
+                fp_services_fail(&e->services, peer, FASTP2P_EUNREACH, "peer offline");
+                continue;
+            }
             CHECK(!strcmp(peer, "node-bbbb"));
             if (e->offline) {
                 ++e->asked;
@@ -223,6 +228,7 @@ static void configure(end *e, bool more, bool no_relay, bool member) {
     memset(n, 0, sizeof(*n));
     n->address = self_of(e);
     n->no_relay = no_relay;
+    n->on_demand = on_demand;
     n->peer_count = member ? 2 : 1;
     /* The order may change, the member is the same. */
     int at = member && more ? 1 : 0;
@@ -391,6 +397,26 @@ static void idle_case(void) {
     CHECK(A.conns == 2);
     all_down();
 }
+/* One that is to be kept is made without a packet, and stays. */
+static void keep_case(void) {
+    uint32_t n = 0;
+    idle_time = 1000000000;
+    on_demand = 0;
+    status = (fp_mesh_status){0};
+    all_up(0, 5, 0);
+    for (int i = 0; i < 100 && status.kind != FP_ROUTE_DIRECT; ++i) {
+        nap(20);
+        ask(&A, look_a);
+    }
+    CHECK(status.kept && status.kind == FP_ROUTE_DIRECT);
+    nap(6000);
+    CHECK(A.id && B.id && A.conns == 1 && B.conns == 1 && !A.got && !B.got);
+    send_to(&A, NET(2), 0, n++, 100);
+    WAIT(B.got == 1, 1000);
+    all_down();
+    on_demand = 1;
+    idle_time = UINT64_C(30000000000);
+}
 static void wake_online(void) { fp_mesh_online(A.mesh, "node-bbbb"); }
 static void wake_only(void) { CHECK(!fp_mesh_wake(A.mesh, "node-bbbb", op_monotonic_ns()) && fp_mesh_wake(A.mesh, "nobody", 0)); }
 static void offline_case(void) {
@@ -512,7 +538,7 @@ static void rate_case(void) {
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } cases[] = {
-        {"talk", talk_case}, {"path", path_case}, {"path-tcp", path_tcp_case}, {"outage", outage_case}, {"idle", idle_case},
+        {"talk", talk_case}, {"path", path_case}, {"path-tcp", path_tcp_case}, {"outage", outage_case}, {"idle", idle_case}, {"keep", keep_case},
         {"offline", offline_case}, {"forbid", forbid_case}, {"config", config_case}, {"rate", rate_case},
     };
     signal(SIGPIPE, SIG_IGN);

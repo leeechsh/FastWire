@@ -26506,6 +26506,13 @@ static int sdwan_prepare_state(fastp2p_client *c, json_object *config, fp_sdwan 
         free(state);
         return FASTP2P_EINVAL;
     }
+    if (state->on_demand < 0) {
+#ifdef FP_MOBILE_CONSUMER
+        state->on_demand = 1; /* it would keep the radio awake */
+#else
+        state->on_demand = c->embedded; /* an app, beside the program of this network */
+#endif
+    }
     if (state->central && !strcmp(state->center, c->node))
         state->center_index = FP_SDWAN_LOCAL;
     for (unsigned i = 0; i < state->peer_count; ++i) {
@@ -28827,6 +28834,10 @@ static void report_network(const fastp2p_client *c, json_object *status, bool si
             if (p && m.traffic) {
                 const char *what = mesh_state(&m);
                 op_js(p, "link", !what ? "none" : m.kind == FP_ROUTE_NONE ? "pending" : what);
+                if (m.kept)
+                    json_object_object_add(p, "kept", json_object_new_boolean(1));
+                if (m.kind == FP_ROUTE_NONE && m.failure)
+                    op_js(p, "failure", m.failure);
                 if (m.kind == FP_ROUTE_DIRECT)
                     op_js(p, "directProtocol", direct_protocol(c, s->peers[i].node));
                 if (m.kind != FP_ROUTE_NONE && m.rtt)

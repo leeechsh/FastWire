@@ -7,6 +7,7 @@
 #define PROBE_CURRENT (200 * MS)
 #define PROBE_STANDBY SECOND
 #define PROBE_HURRY (50 * MS)
+#define PROBE_QUIET (15 * SECOND) /* NATs forget a mapping after 30 s, or later */
 #define SILENT_MIN (400 * MS)
 #define SILENT_MAX (3 * SECOND)
 #define STALE (2 * SECOND)       /* silent for this much longer: look for a new carrier */
@@ -34,11 +35,16 @@ static carrier *find(const fp_pathset *ps, uint32_t handle) {
     return NULL;
 }
 static uint64_t worst_rtt(const carrier *c) { return max(c->rtt[0], c->rtt[1]); }
+static uint64_t pace(const fp_pathset *ps, bool current) {
+    return ps->quiet ? PROBE_QUIET : current ? PROBE_CURRENT : PROBE_STANDBY;
+}
+/* How much later than usual an answer may come. */
+static uint64_t slack(const fp_pathset *ps) { return ps->quiet ? PROBE_QUIET : 0; }
 /* Longer than the gap that two lost probes leave, with the hurried ones
  * that follow. A standby is probed less often. */
 static uint64_t limit(const fp_pathset *ps, const carrier *c) {
     uint64_t n = max(SILENT_MIN, 300 * MS + 2 * worst_rtt(c));
-    return (n < SILENT_MAX ? n : SILENT_MAX) + (c->handle == ps->current ? 0 : PROBE_STANDBY);
+    return (n < SILENT_MAX ? n : SILENT_MAX) + (c->handle == ps->current ? 0 : PROBE_STANDBY) + slack(ps);
 }
 static uint64_t basis(const fp_pathset *ps, const carrier *c) {
     return max(c->proven, max(c->since, ps->fresh));
@@ -60,12 +66,12 @@ static bool any_alive(const fp_pathset *ps, uint64_t now) {
     return false;
 }
 /* The answer to the last regular probe is late by then. */
-static uint64_t overdue(const carrier *c) { return PROBE_CURRENT + 50 * MS + worst_rtt(c) / 4; }
+static uint64_t overdue(const fp_pathset *ps, const carrier *c) { return pace(ps, true) + 50 * MS + worst_rtt(c) / 4; }
 
 static uint64_t interval(const fp_pathset *ps, const carrier *c, uint64_t now) {
     const carrier *cur = find(ps, ps->current);
-    if (cur && silent(ps, cur, now) < overdue(cur))
-        return c == cur ? PROBE_CURRENT : PROBE_STANDBY;
+    if (cur && silent(ps, cur, now) < overdue(ps, cur))
+        return ps->quiet && silent(ps, c, now) >= overdue(ps, c) ? PROBE_STANDBY : pace(ps, c == cur);
     /* Ask everywhere at once: the answers decide where to go. */
     bool long_gone = cur ? stale(ps, cur, now) : after(now, ps->gone_at) >= STALE;
     return long_gone ? PROBE_CURRENT : PROBE_HURRY;
@@ -90,6 +96,13 @@ void fp_pathset_busy(fp_pathset *ps, bool busy, uint64_t now) {
             ps->c[i].kick = false;
     }
     ps->busy = busy;
+    ps->due = 0;
+}
+
+void fp_pathset_quiet(fp_pathset *ps, bool quiet, uint64_t now) {
+    if (ps->quiet && !quiet) /* what was not asked was not answered */
+        ps->fresh = ps->busy_at = now;
+    ps->quiet = quiet;
     ps->due = 0;
 }
 
@@ -140,7 +153,7 @@ bool fp_pathset_answer(fp_pathset *ps, uint32_t handle, uint64_t token, uint64_t
     uint64_t quiet = after(now, basis(ps, c));
     if (quiet >= limit(ps, c))
         c->alive_since = now;
-    if (ps->busy && handle == ps->current && quiet >= KICK)
+    if (ps->busy && handle == ps->current && quiet >= KICK + slack(ps))
         c->kick = true;
     if (handle == ps->current && now - c->since >= SETTLED)
         c->forced = 0;
@@ -230,7 +243,7 @@ bool fp_pathset_next(fp_pathset *ps, uint64_t now, fp_pathset_action *out) {
         if (!c->handle)
             continue;
         if (c->handle != ps->current && c->handle != ps->moving && now >= c->blocked_until &&
-            silent(ps, c, now) >= (count > FP_PATHSET_MAX / 2 ? DEAD_CROWDED : DEAD)) {
+            silent(ps, c, now) >= (count > FP_PATHSET_MAX / 2 ? DEAD_CROWDED : DEAD) + slack(ps)) {
             *out = (fp_pathset_action){.what = FP_PATHSET_DROP, .carrier = c->handle};
             forget(ps, c, now);
             return true;
@@ -256,12 +269,12 @@ uint64_t fp_pathset_deadline(fp_pathset *ps, uint64_t now) {
         if (!c->handle)
             continue;
         uint64_t next = c->probed + interval(ps, c, now);
-        if (c->handle == ps->current && basis(ps, c) + overdue(c) > now &&
-            basis(ps, c) + overdue(c) < next)
-            next = basis(ps, c) + overdue(c);
+        if ((c->handle == ps->current || ps->quiet) && basis(ps, c) + overdue(ps, c) > now &&
+            basis(ps, c) + overdue(ps, c) < next)
+            next = basis(ps, c) + overdue(ps, c);
         at = next < at ? next : at;
     }
-    uint64_t end = max(ps->proven, ps->busy_at) + ps->grace;
+    uint64_t end = max(ps->proven, ps->busy_at) + ps->grace + slack(ps);
     if (end > now && end < at)
         at = end;
     ps->due = at == UINT64_MAX ? 0 : at;
@@ -311,7 +324,7 @@ fp_pathset_status fp_pathset_get(const fp_pathset *ps, uint64_t now) {
     s.suspect = !any_alive(ps, now);
     /* A closed current carrier is no outage while another one can take over. */
     if (cur ? stale(ps, cur, now) : s.suspect || after(now, ps->gone_at) >= STALE)
-        s.state = s.suspect && s.silent >= ps->grace ? FP_PATHSET_LOST : FP_PATHSET_RECOVERING;
+        s.state = s.suspect && s.silent >= ps->grace + slack(ps) ? FP_PATHSET_LOST : FP_PATHSET_RECOVERING;
     /* With nothing left there is nothing to wait for. */
     s.seek = s.suspect && (s.state != FP_PATHSET_UP || !any(ps));
     return s;

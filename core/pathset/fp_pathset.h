@@ -27,7 +27,7 @@ typedef struct {
 
 typedef struct {
     fp_carrier_state c[FP_PATHSET_MAX];
-    bool client, busy, moving_now;
+    bool client, busy, quiet, moving_now;
     uint32_t last, current, moving;
     uint64_t grace, proven, busy_at, gone_at;
     uint64_t fresh; /* silence before this was our own delay, not the path's */
@@ -41,6 +41,9 @@ void fp_pathset_init(fp_pathset *, bool client, uint64_t grace);
 void fp_pathset_grace(fp_pathset *, uint64_t grace);
 /* Without services nothing is probed and nothing is lost. */
 void fp_pathset_busy(fp_pathset *, bool busy, uint64_t now);
+/* Busy, but only to keep the ways open: probes are rare, enough for a NAT to
+ * keep its mapping, and all time limits are longer by as much. */
+void fp_pathset_quiet(fp_pathset *, bool quiet, uint64_t now);
 
 /* A carrier that just made a round trip, taking rtt. The first ever becomes
  * the current one. 0: no room. */

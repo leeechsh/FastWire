@@ -66,6 +66,7 @@ typedef struct {
     int transport;
     int prefer_ipv4;
     int no_relay;
+    int on_demand; /* connect to a member when a packet needs it, else always. -1: not configured */
     char center[32];
     uint32_t address;
     uint32_t subnet;

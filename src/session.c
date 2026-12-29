@@ -1447,7 +1447,7 @@ static void link_detach(void *part, int code, const char *reason) {
     free(l->current);
     free(l);
 }
-static bool link_busy(void *part, uint64_t *grace, uint64_t now) {
+static fp_use link_busy(void *part, uint64_t *grace, uint64_t now) {
     fp_session_link *l = part;
     bool busy = false, open = false;
     uint64_t longest = 0;
@@ -1464,7 +1464,7 @@ static bool link_busy(void *part, uint64_t *grace, uint64_t now) {
     }
     unlock(&l->hub->lock);
     *grace = open ? longest : RECOVER_DEFAULT;
-    return busy;
+    return busy ? FP_USE_ACTIVE : FP_USE_NONE;
 }
 static void session_service(session *s, uint64_t now) {
     if (s->send_accept) {

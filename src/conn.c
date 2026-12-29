@@ -272,7 +272,8 @@ static void got_signal(fp_conn *c, slot *s, const uint8_t *p, uint64_t now) {
     else if (p[0] == PONG)
         (void)fp_pathset_answer(&c->paths, s->handle, value, now);
     else
-        finish(c, 0, "the peer closed the connection", false);
+        (int32_t)(uint32_t)value == FASTP2P_EUNREACH ? finish(c, FASTP2P_EUNREACH, "the peer lost the connection", false)
+                                                     : finish(c, 0, "the peer closed the connection", false);
 }
 void fp_conn_receive(fp_conn *c, uint32_t carrier, const uint8_t *p, size_t size, uint64_t now) {
     slot *s = c->ended ? NULL : find(c, carrier);
@@ -346,13 +347,16 @@ int fp_conn_service(fp_conn *c, uint64_t now) {
     }
     if (c->link) {
         uint64_t grace;
-        bool busy = fp_link_busy(c->link, &grace, now);
+        fp_use use = fp_link_busy(c->link, &grace, now);
+        bool busy = use != FP_USE_NONE;
         if (busy)
             c->idle_since = now;
         else if (now - c->idle_since >= (c->client ? IDLE_TIME : IDLE_SERVER))
             return ended(c, 0, "idle");
         if (busy != c->paths.busy)
             fp_pathset_busy(&c->paths, busy, now);
+        if ((use == FP_USE_KEPT) != c->paths.quiet)
+            fp_pathset_quiet(&c->paths, use == FP_USE_KEPT, now);
         fp_pathset_grace(&c->paths, grace);
         act(c, now);
         look(c);

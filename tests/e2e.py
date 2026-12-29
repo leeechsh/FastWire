@@ -1029,7 +1029,7 @@ def mesh(first):
             return self.member(own, to).get("link")
 
     def direct(c):
-        c.begin()
+        c.begin(OnDemand=True)
         time.sleep(.5)
         check(not c.b.gateway.asked, "it connected without a reason")
         there, back = c.send(alpha, bravo), c.send(bravo, alpha)
@@ -1037,6 +1037,19 @@ def mesh(first):
         check(c.link(alpha, bravo) == c.link(bravo, alpha) == "direct", "not a direct link")
         check(c.b.gateway.meetings == 1, "more than one connection")
         return gap
+
+    def kept(c):
+        """Without a packet, and again after one of them was away."""
+        c.begin(OnDemand=False)
+        for again in range(2):
+            c.b.until("a link", lambda: c.link(alpha, bravo) == c.link(bravo, alpha) == "direct", 20)
+            check(c.member(alpha, bravo).get("kept"), "it does not say so")
+            if not again:
+                c.b.kill(bravo)
+                c.b.start(bravo, config(bravo, OnDemand=False), port=c.between.ports[bravo], env=c.env)
+                c.b.until("sign-in", lambda: c.b.gateway.signed_in == 3)
+                time.sleep(1)
+        return c.send(alpha, bravo)(.98)
 
     def by_relay(c):
         c.begin()
@@ -1112,6 +1125,7 @@ def mesh(first):
 
     cases = {
         "a mesh over a direct path": (direct, {"direct": True, "sites": 0}),
+        "a mesh keeps its links": (kept, {"direct": True, "sites": 0}),
         "a mesh over a relay, then a direct path": (by_relay, {}),
         "the direct path of a mesh dies": (direct_dies, {"direct": True}),
         "a mesh wants no relay": (strict, {}),

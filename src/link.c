@@ -302,18 +302,19 @@ void fp_link_free(fp_link *l, int code, const char *reason) {
         stream_free(l, l->streams);
     free(l);
 }
-bool fp_link_busy(fp_link *l, uint64_t *grace, uint64_t now) {
-    bool busy = false;
+fp_use fp_link_busy(fp_link *l, uint64_t *grace, uint64_t now) {
+    fp_use most = FP_USE_NONE;
     uint64_t longest = 0;
     EACH(l->services, i) {
         uint64_t one = 0;
-        if (PART(l, i, busy, &one, now)) {
-            busy = true;
+        fp_use use = PART(l, i, busy, &one, now);
+        if (use) {
+            most = use > most ? use : most;
             longest = one > longest ? one : longest;
         }
     }
     *grace = longest;
-    return busy;
+    return most;
 }
 void fp_link_recover(fp_link *l, bool recovering, uint64_t silent, uint64_t now) {
     EACH(l->services, i)

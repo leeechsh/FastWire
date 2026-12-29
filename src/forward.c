@@ -1403,7 +1403,7 @@ static void on_detach(void *user, int code, const char *reason) {
     --p->peer->refs;
     free(p);
 }
-static bool on_busy(void *user, uint64_t *grace, uint64_t now) {
+static fp_use on_busy(void *user, uint64_t *grace, uint64_t now) {
     part *p = user;
     bool open = p->peer->waiting > 0; /* perhaps for a better path of this link */
     for (const flow *fl = p->f->flows; fl && !open; fl = fl->next)
@@ -1414,7 +1414,7 @@ static bool on_busy(void *user, uint64_t *grace, uint64_t now) {
     if (open)
         p->used = now;
     *grace = open ? GRACE : LINGER_GRACE;
-    return open || (!p->recovering && since(p->used, now) < LINGER);
+    return open || (!p->recovering && since(p->used, now) < LINGER) ? FP_USE_ACTIVE : FP_USE_NONE;
 }
 static void on_recover(void *user, bool recovering, uint64_t silent, uint64_t now) {
     part *p = user;

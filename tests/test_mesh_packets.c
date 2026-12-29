@@ -471,6 +471,43 @@ static void demand(void) {
     on_datagram(ac, d, 1);
     CHECK(!a.net.drop_parse);
     on_detach(ac, 0, "");
+
+    /* All links are kept, at a low price while nothing is sent. */
+    configure(&a, NET("1", PEER("node-bbbb", "2", "") "," PEER("node-cccc", "3", ""), ",\"OnDemand\":false"));
+    CHECK(wanted(&a, "node-bbbb") && wanted(&a, "node-cccc"));
+    ab = on_attach(a.mesh, &to_b, 2);
+    CHECK(!wanted(&a, "node-bbbb") && on_busy(ab, &grace, clock_ns) == FP_USE_ACTIVE && on_relay(a.mesh, "node-bbbb") == FP_RELAY_ALLOWED);
+    LATER(MESH_LINGER + NS);
+    CHECK(on_busy(ab, &grace, clock_ns) == FP_USE_KEPT && grace == GRACE && on_relay(a.mesh, "node-bbbb") == FP_RELAY_WAITS);
+    to_b.path = FASTP2P_PATH_SITE_RELAY;
+    CHECK(on_relay(a.mesh, "node-bbbb") == FP_RELAY_ALLOWED);
+    to_b.path = FASTP2P_PATH_DIRECT;
+    on_datagram(ab, (const uint8_t[]){WHOLE}, 1); /* a sign of life is no traffic */
+    CHECK(on_busy(ab, &grace, clock_ns) == FP_USE_KEPT);
+    SEND(2);
+    CHECK(on_busy(ab, &grace, clock_ns) == FP_USE_ACTIVE && on_relay(a.mesh, "node-bbbb") == FP_RELAY_ALLOWED);
+    CHECK(take_one(ab, d, 1336, true) == 101);
+    on_detach(ab, FASTP2P_EUNREACH, "lost");
+    CHECK(wanted(&a, "node-bbbb"));
+    /* The peer left on purpose, as phones do: until we send, or it comes online again. */
+    ab = on_attach(a.mesh, &to_b, 2);
+    on_detach(ab, FASTP2P_ECLOSED, "");
+    CHECK(!wanted(&a, "node-bbbb") && fp_mesh_get(a.mesh, 0, &s, clock_ns) && !s.kept);
+    SEND(2);
+    CHECK(wanted(&a, "node-bbbb"));
+    LATER(HELD_TIME + MS);
+    CHECK(!wanted(&a, "node-bbbb"));
+    fp_mesh_online(a.mesh, "node-bbbb");
+    CHECK(wanted(&a, "node-bbbb"));
+    on_fail(a.mesh, "node-bbbb", FASTP2P_EUNSUPPORTED, "");
+    CHECK(!wanted(&a, "node-bbbb") && fp_mesh_get(a.mesh, 0, &s, clock_ns) && !strcmp(s.failure, "version"));
+    /* A phone does not follow. In a star only the center counts. */
+    configure(&a, NET("1", PEER("node-bbbb", "2", ""), ",\"OnDemand\":true"));
+    ab = on_attach(a.mesh, &to_b, 2);
+    LATER(MESH_LINGER + NS);
+    on_datagram(ab, (const uint8_t[]){WHOLE}, 1);
+    CHECK(!on_busy(ab, &grace, clock_ns));
+    on_detach(ab, 0, "");
     node_free(&a);
 }
 

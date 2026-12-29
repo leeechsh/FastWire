@@ -191,6 +191,12 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
             return sdwan_reject(why, why_len, "sdwan Relay must be allow or forbid");
         state->no_relay = !strcmp(relay, "forbid");
     }
+    state->on_demand = -1;
+    if (json_object_object_get_ex(config, "OnDemand", &value)) {
+        if (!json_object_is_type(value, json_type_boolean))
+            return sdwan_reject(why, why_len, "sdwan OnDemand must be a boolean");
+        state->on_demand = json_object_get_boolean(value);
+    }
     const char *ignore_env = getenv("FASTP2P_SDWAN_IGNORE_DNS");
     if (ignore_env &&
         (!strcmp(ignore_env, "1") || !strcmp(ignore_env, "true") || !strcmp(ignore_env, "TRUE")))

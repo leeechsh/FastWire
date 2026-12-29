@@ -406,6 +406,46 @@ static void answers(void) {
     fp_pathset_follow(&p, 5, now); /* only a server follows */
     CHECK(p.current == one);
 }
+/* Nothing is sent, but the way stays open at a low price. A cut is still noticed. */
+static void quiet(void) {
+    begin();
+    int d = add(DIRECT, 20), r = add(RELAY, 40);
+    run(5000);
+    for (int e = 0; e < 2; ++e)
+        fp_pathset_quiet(&end[e], true, now), fp_pathset_grace(&end[e], 45000 * MS);
+    serve(0), serve(1);
+    probes = moves = 0;
+    run(600000);
+    CHECK(on(0) == d && up() && !moves && !drops && !status(0).suspect && !status(0).seek);
+    CHECK(probes >= 150 && probes <= 170); /* two ends, two ways, four a minute */
+    ways[d].loss = ways[r].loss = 100;     /* of 1000: lost probes are asked again, and nothing is torn down */
+    run(600000);
+    CHECK(up() && !status(0).suspect && probes < 2000);
+    ways[d].loss = ways[r].loss = 0;
+    run(40000);
+    ways[d].cut = 3;
+    unsigned took = UNTIL(on(0) == r, 17000);
+    printf("a cut while quiet: %u ms\n", took);
+    ways[d].cut = 0;
+    run(120000);
+    CHECK(up());
+    /* Something is to be sent after an unnoticed cut: that counts at once. */
+    int cur = on(0);
+    run(1000);
+    ways[cur].cut = 3;
+    run(10);
+    for (int e = 0; e < 2; ++e)
+        fp_pathset_quiet(&end[e], false, now);
+    serve(0), serve(1);
+    took = UNTIL(on(0) != cur && on(0) >= 0, 1500);
+    printf("a cut found when it is needed: %u ms\n", took);
+    /* Everything is gone for good. */
+    for (int e = 0; e < 2; ++e)
+        fp_pathset_quiet(&end[e], true, now);
+    ways[d].cut = ways[r].cut = 3;
+    serve(0), serve(1);
+    UNTIL(status(0).state == FP_PATHSET_LOST, 65000);
+}
 /* Whatever happens, once a way works again both ends must settle on it. */
 static void storm(void) {
     unsigned worst = 0, tried = 0;
@@ -452,6 +492,7 @@ int main(void) {
     overlap();
     stall();
     answers();
+    quiet();
     storm();
     puts("pathset: ok");
     return 0;

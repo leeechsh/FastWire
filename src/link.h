@@ -24,6 +24,9 @@ enum {
 /* Those who wait for a peer whose key is now known. */
 enum { FP_KEY_REFUSED = 1, FP_KEY_WAITS = 2 };
 
+/* Kept: nothing goes over it now, but it must stay open for later. */
+typedef enum { FP_USE_NONE, FP_USE_KEPT, FP_USE_ACTIVE } fp_use;
+
 /* user: the service. part: what attach() returned for one link. The functions
  * from opened() on run inside QUIC and must not call it, see opq_session_ops. */
 typedef struct {
@@ -43,7 +46,7 @@ typedef struct {
     void (*requeue)(void *part);
     void (*detach)(void *part, int code, const char *reason);
     /* In use, and how long a silence the users want to outlive. */
-    bool (*busy)(void *part, uint64_t *grace, uint64_t now);
+    fp_use (*busy)(void *part, uint64_t *grace, uint64_t now);
     void (*recover)(void *part, bool recovering, uint64_t silent, uint64_t now);
     /* Once per step, before QUIC sends. */
     void (*service)(void *part, uint64_t now);
@@ -82,7 +85,7 @@ void fp_services_fail(const fp_services *, const char *peer, int code, const cha
 fp_link *fp_link_new(const fp_services *, opq *, const char *self, const char *peer, const uint8_t key[32], bool server);
 void fp_link_requeue(fp_link *);
 void fp_link_free(fp_link *, int code, const char *reason);
-bool fp_link_busy(fp_link *, uint64_t *grace, uint64_t now);
+fp_use fp_link_busy(fp_link *, uint64_t *grace, uint64_t now);
 void fp_link_recover(fp_link *, bool recovering, uint64_t silent, uint64_t now);
 /* stream: TCP between the two. route: changes whenever traffic moves to
  * another way of the same kind. */
