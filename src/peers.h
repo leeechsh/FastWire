@@ -74,6 +74,8 @@ typedef struct {
     bool tcp;
 } fp_peers_direct;
 bool fp_peers_address(const fp_peers *, const char *peer, fp_peers_direct *);
+/* The URL of the relay site that the connection uses now, or NULL. */
+const char *fp_peers_site_url(const fp_peers *, const char *peer);
 /* A connection works over a direct path across the internet. */
 bool fp_peers_internet(const fp_peers *, uint64_t now);
 /* The network has changed: try again soon. */

@@ -28759,7 +28759,7 @@ const char *fastp2p_client_last_error(const fastp2p_client *c) {
     return c ? c->error : "invalid client";
 }
 
-/* Only probe existing direct tunnels. A relay answers heartbeats itself. */
+/* Connects to members at rest. The next report has the path and its time. */
 int fastp2p_client_ping(fastp2p_client *c, const char *peer) {
     if (!c || !c->sdwan || !c->login_ok)
         return FASTP2P_ESTATE;
@@ -28797,7 +28797,13 @@ const char *fastp2p_client_forward_state(const fastp2p_client *c, int udp, uint1
     return c ? fp_forwards_state(c->forwards, udp != 0, port) : "stopped";
 }
 
-static void report_network(const fastp2p_client *c, json_object *status) {
+/* Where the relay is that a peer uses: host and port of its URL. */
+static void report_site(const fastp2p_client *c, const char *peer, json_object *o) {
+    const char *url = fp_peers_site_url(c->peers, peer), *host = url ? strstr(url, "://") : NULL;
+    if (host)
+        json_object_object_add(o, "siteHost", json_object_new_string_len(host + 3, (int)strcspn(host + 3, "/?#")));
+}
+static void report_network(const fastp2p_client *c, json_object *status, bool sites) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     uint64_t now = mono();
     if (c && c->sdwan) {
@@ -28821,11 +28827,10 @@ static void report_network(const fastp2p_client *c, json_object *status) {
             if (p && m.traffic) {
                 const char *what = mesh_state(&m);
                 op_js(p, "link", !what ? "none" : m.kind == FP_ROUTE_NONE ? "pending" : what);
-                if (m.kind == FP_ROUTE_DIRECT) {
+                if (m.kind == FP_ROUTE_DIRECT)
                     op_js(p, "directProtocol", direct_protocol(c, s->peers[i].node));
-                    if (m.rtt)
-                        op_ju(p, "rttUs", (m.rtt + 999) / 1000);
-                }
+                if (m.kind != FP_ROUTE_NONE && m.rtt)
+                    op_ju(p, "rttUs", (m.rtt + 999) / 1000);
                 write_traffic(c, &m, p, now);
             }
             for (unsigned r = 0; p && r < s->table.count; ++r) {
@@ -28856,14 +28861,14 @@ static void report_network(const fastp2p_client *c, json_object *status) {
         if (!p || !link || !strcmp(old, "direct") || (!strcmp(old, "relay") && !strcmp(link, "relay")))
             continue;
         op_js(p, "link", link);
-        if (!strcmp(link, "direct")) {
+        if (!strcmp(link, "direct"))
             op_js(p, "directProtocol", direct_protocol(c, forward));
-            if (rtt)
-                json_object_object_add(p, "rttUs", json_object_new_int64((rtt + 999) / 1000));
-        }
+        if (rtt)
+            json_object_object_add(p, "rttUs", json_object_new_int64((rtt + 999) / 1000));
     }
     json_object_object_foreach(index, name, peer) {
-        (void)name;
+        if (sites && !strcmp(op_string(peer, "link"), "relay"))
+            report_site(c, name, peer);
         json_object_array_add(out, json_object_get(peer));
     }
     json_object_put(index);
@@ -28875,7 +28880,7 @@ char *fastp2p_client_report(const fastp2p_client *c, unsigned parts) {
     if (!root)
         return NULL;
     if (parts & FASTP2P_REPORT_NETWORK)
-        report_network(c, root);
+        report_network(c, root, parts & FASTP2P_REPORT_SITES);
     const char *text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     char *out = text ? strdup(text) : NULL;
     json_object_put(root);
@@ -28917,7 +28922,7 @@ int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size
     op_ju(root, "steps", c->steps);
     op_ju(root, "clientBytes", sizeof(*c));
     op_js(root, "relayEnrollment", c->enroll_error ? "error" : c->enroll_next ? "pending" : "unknown");
-    report_network(c, root);
+    report_network(c, root, false);
     if (!c->sdwan) {
         op_ju(root, "networkReady", 0);
         op_ju(root, "ipReady", 0);

@@ -614,6 +614,14 @@ bool fp_peers_address(const fp_peers *p, const char *name, fp_peers_direct *out)
         }
     return false;
 }
+const char *fp_peers_site_url(const fp_peers *p, const char *name) {
+    const peer *e = p ? peer_find(p, name) : NULL;
+    uint32_t at = e && e->conn ? fp_conn_current(e->conn) : 0;
+    for (const way *w = at ? p->ways : NULL; w; w = w->next)
+        if (w->peer == e && w->carrier == at && !w->dead && w->relay)
+            return w->relay->url;
+    return NULL;
+}
 bool fp_peers_internet(const fp_peers *p, uint64_t now) {
     for (const way *w = p ? p->ways : NULL; w; w = w->next)
         if (w->carrier && !w->dead && !w->relay && !w->lan && live(w->peer, now) &&

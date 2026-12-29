@@ -99,7 +99,8 @@ FASTP2P_API const char *fastp2p_client_forward_state(const fastp2p_client *, int
  * path and its round trip time. ESTATE = not online, or no such member. */
 FASTP2P_API int fastp2p_client_ping(fastp2p_client *, const char *peer);
 enum {
-    FASTP2P_REPORT_NETWORK = 1u /* Adapter state and peers. */
+    FASTP2P_REPORT_NETWORK = 1u, /* Adapter state and peers. */
+    FASTP2P_REPORT_SITES = 2u    /* With it: which relay site carries a peer. */
 };
 /* A JSON object with the chosen parts, to be released with fastp2p_free. The
  * client may be NULL, which gives an empty network. NULL on failure. */

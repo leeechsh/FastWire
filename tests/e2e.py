@@ -1018,12 +1018,15 @@ def mesh(first):
                 return longest
             return result
 
-        def link(self, own, to):
+        def member(self, own, to):
             count = self.b.out(own).count("\nreport") + self.b.out(own).startswith("report")
             self.b.say(own, "report")
             self.b.until("a report", lambda: self.b.out(own).count("report {") > count and self.b.out(own).endswith("\n"), 5)
             last = json.loads(self.b.out(own).split("report ")[-1].splitlines()[0])
-            return next((p.get("link") for p in last["peers"] if p["name"] == to), None)
+            return next((p for p in last["peers"] if p["name"] == to), {})
+
+        def link(self, own, to):
+            return self.member(own, to).get("link")
 
     def direct(c):
         c.begin()
@@ -1039,10 +1042,13 @@ def mesh(first):
         c.begin()
         c.send(alpha, bravo)(.98)
         check(c.link(alpha, bravo) == "relay" and c.sites[0].forwarded, "not a relay")
+        seen = c.member(alpha, bravo)
+        check(seen.get("siteHost") == c.sites[0].url.split("/")[2] and seen.get("rttUs"), f"nothing about the site: {seen}")
         later = c.send(alpha, bravo, 3000)
         time.sleep(1)
         c.between.direct = True
         c.b.until("the direct path", lambda: c.link(alpha, bravo) == "direct", 25)
+        check("siteHost" not in c.member(alpha, bravo), "it still names the site")
         return later(.99, 500, 40)
 
     def direct_dies(c):

@@ -8,6 +8,10 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <stdio.h>
+#endif
 
 #define SECOND UINT64_C(1000000000)
 #define MS UINT64_C(1000000)
@@ -75,6 +79,9 @@ struct fp_relays {
     CURLM *multi;
     EVP_PKEY *key;
     char *ca;
+#ifdef __ANDROID__
+    struct curl_blob system; /* the certificates of the system */
+#endif
     site *sites;
     uint64_t now; /* of this step */
 };
@@ -132,10 +139,47 @@ static void failed(site *s, bool silent, uint64_t now) {
     if (!again && s->failures < 5)
         ++s->failures;
 }
-static bool trust(CURL *ws, const char *ca) {
-    if (ca)
-        return curl_easy_setopt(ws, CURLOPT_CAINFO, ca) == CURLE_OK;
-#if defined(__linux__)
+#ifdef __ANDROID__
+/* A directory with one PEM file each, under names that OpenSSL no longer
+ * uses. Since Android 14 updates come with the first one. */
+static void system_certificates(struct curl_blob *out) {
+    static const char *const places[] = {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"};
+    char *all = NULL;
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(places) / sizeof(*places) && !used; ++i) {
+        DIR *d = opendir(places[i]);
+        for (struct dirent *e; d && used < 4u << 20 && (e = readdir(d));) {
+            char path[512];
+            FILE *f = *e->d_name != '.' && snprintf(path, sizeof(path), "%s/%s", places[i], e->d_name) < (int)sizeof(path)
+                          ? fopen(path, "rb") : NULL;
+            for (size_t got = 1; f && got && used < 4u << 20;) {
+                char *more = realloc(all, used + 16385);
+                if (!more)
+                    break;
+                all = more;
+                got = fread(all + used, 1, 16384, f);
+                used += got;
+            }
+            if (f) {
+                fclose(f);
+                if (used)
+                    all[used++] = '\n';
+            }
+        }
+        if (d)
+            closedir(d);
+    }
+    *out = (struct curl_blob){.data = all, .len = used, .flags = CURL_BLOB_NOCOPY};
+}
+#endif
+static bool trust(CURL *ws, fp_relays *r) {
+    if (r->ca)
+        return curl_easy_setopt(ws, CURLOPT_CAINFO, r->ca) == CURLE_OK;
+#if defined(__ANDROID__)
+    if (!r->system.len)
+        system_certificates(&r->system);
+    return r->system.len && curl_easy_setopt(ws, CURLOPT_CAINFO_BLOB, &r->system) == CURLE_OK;
+#elif defined(__linux__)
     static const char *const paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
                                         "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-bundle.crt"};
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i)
@@ -155,7 +199,7 @@ static bool dial(site *s, uint64_t now) {
                  SET(PROXY, "") && SET(CONNECTTIMEOUT_MS, 10000L) && SET(TIMEOUT_MS, (long)(DIAL_TIME / MS)) &&
                  SET(SSL_VERIFYPEER, 1L) && SET(SSL_VERIFYHOST, 2L) &&
                  SET(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_3)) ||
-        !trust(ws, s->owner->ca) || curl_multi_add_handle(s->owner->multi, ws) != CURLM_OK)
+        !trust(ws, s->owner) || curl_multi_add_handle(s->owner->multi, ws) != CURLM_OK)
         return false;
 #undef SET
     s->state = DIALING;
@@ -427,6 +471,9 @@ void fp_relays_free(fp_relays *r) {
     }
     EVP_PKEY_free(r->key);
     free(r->ca);
+#ifdef __ANDROID__
+    free(r->system.data);
+#endif
     free(r);
 }
 bool fp_relays_done(fp_relays *r, const CURLMsg *m, uint64_t now) {

@@ -147,7 +147,7 @@ static void command(fastp2p_client *c, char *line) {
     } else if (!strcmp(line, "cut")) {
         raise(SIGUSR1);
     } else if (!strcmp(line, "report")) {
-        char *text = fastp2p_client_report(c, FASTP2P_REPORT_NETWORK);
+        char *text = fastp2p_client_report(c, FASTP2P_REPORT_NETWORK | FASTP2P_REPORT_SITES);
         printf("report %s\n", text);
         fastp2p_free(text);
     } else if (sscanf(line, "%*s %31s %u %u", address, &a, &b) >= 2 && a) {

@@ -127,6 +127,6 @@ WSS 丢一个包，后面的都要等它重传，紧急的消息也不能超过�
 - **会话要求只走直连（`FASTP2P_SESSION_NO_RELAY`）时，** 它打开期间，这个对端的所有会话都不用中继。
 - 应用从连接状态的 `relayed` 得知当前是否走中继。
 - 最后一次需要后 30 秒，引擎关闭站点连接。
-- 站点的证书用系统根证书检查，或用环境变量 `FASTPEER_SITE_CA` 指定的文件。Android 没有引擎能读的系统证书文件，要指定。用 Schannel 编译的 libcurl 不支持站点连接，只走直连。
+- 站点的证书用系统根证书检查，或用环境变量 `FASTPEER_SITE_CA` 指定的文件。Android 没有合并好的证书文件，引擎读取系统证书目录里的各个文件。用 Schannel 编译的 libcurl 不支持站点连接，只走直连。
 
 实现在 `src/relay.c`（站点连接）、`src/relay_udp.c`（UDP 入口）和 `src/peers.c`（何时使用），测试用的站点是 `tests/relay_site.py`。

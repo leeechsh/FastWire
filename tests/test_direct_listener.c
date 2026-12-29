@@ -795,7 +795,7 @@ static void test_update_handler(void) {
 /* Reproduce the tray's local control snapshot with no relay grant. */
 static int snapshot_presence(fastp2p_client *c) {
     json_object *status = json_object_new_object();
-    report_network(c, status);
+    report_network(c, status, false);
     json_object *peer = json_object_array_get_idx(op_get(status, "peers"), 0);
     assert(peer && !strcmp(op_string(peer, "name"), "FastRemote"));
     json_object *online = op_get(peer, "gatewayOnline");
