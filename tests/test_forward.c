@@ -260,6 +260,7 @@ static void *pump_out(void *arg) {
     p->ok = true;
     return NULL;
 }
+static _Atomic uint64_t arrived; /* at all programs. What was sent may still wait in a buffer */
 static void *pump_in(void *arg) { /* until the end. ok: all is right */
     pipe_end *p = arg;
     uint8_t b[8192];
@@ -277,6 +278,7 @@ static void *pump_in(void *arg) { /* until the end. ok: all is right */
                 return NULL;
             }
         p->done += (uint64_t)k;
+        arrived += (uint64_t)k;
     }
     p->ok = p->done == p->size;
     return NULL;
@@ -754,10 +756,11 @@ static void path_case(void) {
     A.e.up = B.e.up = RELAY;
     WAIT(!A.e.up && !B.e.up, 1000);
     nap(700);
-    uint64_t before = j[0].in.done + j[1].in.done + j[0].out.done + j[1].out.done;
     wires[DIRECT].cut = 3; /* the relay takes over */
-    nap(4000);
-    CHECK(j[0].in.done + j[1].in.done + j[0].out.done + j[1].out.done > before + 100000);
+    nap(1500);
+    uint64_t before = arrived;
+    nap(2500);
+    CHECK(arrived > before + 100000);
     wires[RELAY].cut = 3; /* and now there is nothing */
     nap(8000);
     wires[DIRECT].cut = 0;
