@@ -169,7 +169,13 @@ uint64_t op_monotonic_ns(void) {
                       (uint64_t)frequency.QuadPart);
 #else
     struct timespec t;
+#ifdef __APPLE__
+    /* CLOCK_MONOTONIC follows the adjusted wall clock here and can step back a
+     * little, which ends the process in ngtcp2. This one also runs in sleep. */
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+#else
     clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
     return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
 #endif
 }
