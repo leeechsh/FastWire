@@ -985,6 +985,25 @@ def tcp(first):
     together([(what, lambda i=i, how=how: case(i, *how)) for i, (what, how) in enumerate(cases.items())])
 
 
+def ports(b):
+    """The first probe port of the gateway is mute, for UDP and for TCP."""
+    def start():
+        b.start(alpha, "call", bravo)
+        b.start(bravo, "answer")
+        b.until("sign-in", lambda: all(n in b.gateway.online for n in NAMES))
+
+    start()
+    b.until("the reports", lambda: all(b.gateway.online[n].report.get("udpBlocked") == 0 for n in NAMES), 20)
+    print("over UDP, open after", b.call(alpha)[0], "ms")
+    b.gateway.udp, b.gateway.apart = False, True
+    for name in NAMES:
+        b.kill(name)
+    start()
+    print("over TCP, open after", b.call(alpha)[0], "ms")
+    check(b.gateway.over_tcp, "it was not TCP")
+    check(any("trying the second" in b.log(n) for n in NAMES), "no other port was tried")
+
+
 def mesh(first):
     """The virtual network, with packets that tests/test_e2e_mesh.c makes."""
     names = (*NAMES, "testCharly")
@@ -1238,12 +1257,12 @@ def main():
         raise SystemExit("openssl is needed to make a certificate")
     with tempfile.TemporaryDirectory(prefix="fastwire-") as d:
         try:
-            Probes(udp=sys.argv[2:3] != ["tcp"])
+            probes = Probes(udp=sys.argv[2:3] != ["tcp"], mute=(27180,) if sys.argv[2:3] == ["ports"] else ())
         except OSError as e:
             raise SystemExit(f"ports 27180-27183 on 127.0.0.1 are needed: {e}")
         b = Bench(program, openssl, Path(d))
         try:
-            {"sessions": sessions, "recovery": recovery, "relay": relay, "tcp": tcp, "mesh": mesh, "rate": rate}.get("".join(sys.argv[2:3]), forwards)(b)
+            {"sessions": sessions, "recovery": recovery, "relay": relay, "tcp": tcp, "ports": ports, "mesh": mesh, "rate": rate}.get("".join(sys.argv[2:3]), forwards)(b)
         except BaseException:
             b.show()
             raise

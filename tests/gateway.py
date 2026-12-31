@@ -134,15 +134,23 @@ class Client:
 
 
 class Probes:
-    """Tell a client the address its packet came from, as a NAT would show it."""
+    """Tell a client the address its packet came from, as a NAT would show it.
+    The ports in `mute` never answer, as if a firewall dropped what goes there."""
 
-    def __init__(self, host="127.0.0.1", udp=True):
+    def __init__(self, host="127.0.0.1", udp=True, mute=()):
+        self.kept = []
         for port in PROBE_UDP if udp else ():
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.bind((host, port))
+            if port in mute:
+                self.kept.append(s)
+                continue
             threading.Thread(target=self.udp, args=(s,), daemon=True).start()
         for port in PROBE_TCP:
             s = socket.create_server((host, port))
+            if port in mute:
+                self.kept.append(s)
+                continue
             threading.Thread(target=self.tcp, args=(s,), daemon=True).start()
 
     @staticmethod

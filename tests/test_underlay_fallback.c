@@ -38,7 +38,7 @@ static fastp2p_client *client(void) {
 /* Runs the discovery to its end, with the clock at each deadline that passes unanswered. */
 static void discover(fastp2p_client *c) {
     nat_discovery *n = &c->nat[OP_FAM_V4];
-    assert(nat_discovery_open(c, OP_FAM_V4));
+    assert(nat_discovery_open(c, OP_FAM_V4, 0));
     for (int steps = 0; n->fd >= 0; ++steps) {
         assert(steps < 20);
         if (!answer) {
@@ -49,7 +49,7 @@ static void discover(fastp2p_client *c) {
         const char *seen = "{\"IP\":\"198.51.100.9\",\"port\":40000}";
         assert(!op_frame_add(&b, 2, 1, seen, strlen(seen)));
         op_addr from = c->gateway_addr[OP_FAM_V4];
-        op_addr_set_port(&from, (uint16_t)(27179 + n->phase));
+        op_addr_set_port(&from, n->phase == 2 ? n->compare : n->ask);
         assert(nat_discovery_reply(c, OP_FAM_V4, b.data, b.len, &from, mono()));
         op_buffer_clear(&b);
     }
@@ -137,7 +137,7 @@ int main(void) {
     c = client();
     answers_physical = 0, answers_system = 1;
     uint64_t start = mono();
-    assert(nat_discovery_open(c, OP_FAM_V4) && c->nat[OP_FAM_V4].deadline - start < 3 * NS / 2);
+    assert(nat_discovery_open(c, OP_FAM_V4, 0) && c->nat[OP_FAM_V4].deadline - start < 3 * NS / 2);
     discover(c);
     assert(c->nat[OP_FAM_V4].type == NAT_CONE && by_physical == 3 && by_system == 2); /* one of them opened above */
     assert(op_underlay_fallback() && c->route_answered);

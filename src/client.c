@@ -301,11 +301,14 @@ typedef struct {
     uint64_t deadline;
     int borrowed;
     int sample_udp_ports;
+    unsigned turn; /* times it was sent again, each to the next port of the gateway */
+    uint64_t sampled_at; /* the last answer from a port other than the first */
     unsigned udp_sent, udp_errors, udp_received;
     int udp_last_error;
     uint16_t udp_ports[UDP_MAPPING_SAMPLES];
     uint32_t udp_ips[UDP_MAPPING_SAMPLES];
     uint64_t udp_server_ms[UDP_MAPPING_SAMPLES];
+    char sample_ip[UDP_MAPPING_SAMPLES][OP_ADDR_TEXT];
     int aux_opened;
     op_socket aux_fd[UDP_AUX_PROBES];
     uint16_t udp_aux_ports[UDP_AUX_PROBES];
@@ -317,6 +320,8 @@ typedef struct {
     uint16_t port, port2, second, local_port, local_port2;
     uint64_t deadline, measured_at;
     int retries;
+    uint16_t ask, compare; /* the ports of the gateway that this measurement uses */
+    uint8_t mute;          /* those that did not answer, a bit each from UDP_MAPPING_PROBE_PORT */
     int shared;
     int measured_shared;
     int route_tried;
@@ -678,6 +683,7 @@ struct fastp2p_client {
     } mobile;
     uint64_t token, node_id, reconnect_at, last_rx, heartbeat_at, heartbeat_sent;
     uint64_t gateway_check_at; /* waiting since then for a sign of life */
+    uint64_t wait_failed_at; /* when that may be said again */
     bool gateway_doubtful; /* the network changed since it answered */
     int64_t clock_delta;
     struct {
@@ -3508,8 +3514,8 @@ static void report_mapping_probe(fastp2p_client *c, tunnel *t, int family, const
     char ip[OP_ADDR_TEXT] = "", note[256];
     op_addr_text(&c->gateway_addr[family], ip, sizeof(ip));
     snprintf(note, sizeof(note),
-             "UDP mapping probe %s: local=%u gateway=[%s]:%u sent=%u errors=%u errno=%d received=%u mapped=%u",
-             result, (unsigned)p->local_port, ip, (unsigned)UDP_MAPPING_PROBE_PORT,
+             "UDP mapping probe %s: local=%u gateway=[%s]:%u resent=%u sent=%u errors=%u errno=%d received=%u mapped=%u",
+             result, (unsigned)p->local_port, ip, (unsigned)UDP_MAPPING_PROBE_PORT, p->turn,
              p->udp_sent, p->udp_errors, p->udp_last_error, p->udp_received, (unsigned)p->mapped_port);
     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
 }
@@ -3683,8 +3689,7 @@ static int start_probe(fastp2p_client *c, int index) {
     return 0;
 }
 static void read_udp_mapping(fastp2p_client *c, nat_probe *p, int family, uint64_t now) {
-    int count = p->sample_udp_ports ? UDP_MAPPING_SAMPLES : 1;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 2 * UDP_MAPPING_SAMPLES; ++i) {
         uint8_t data[1024];
         op_addr from = {0};
         from.len = (op_socklen)sizeof(from.u.storage);
@@ -3693,7 +3698,9 @@ static void read_udp_mapping(fastp2p_client *c, nat_probe *p, int family, uint64
             break;
         ++p->udp_received;
         int slot = (int)op_addr_port(&from) - UDP_MAPPING_PROBE_PORT;
-        if (n < 8 || slot < 0 || slot >= count || p->udp_ports[slot] ||
+        if (slot > 0 && slot < UDP_MAPPING_SAMPLES && !p->sample_udp_ports)
+            slot = 0; /* any port will do */
+        if (n < 8 || slot < 0 || slot >= UDP_MAPPING_SAMPLES || p->udp_ports[slot] ||
             op_u16(data + 4) != 2 || op_u16(data + 6) != 0 ||
             op_u32(data) != (uint32_t)(n - 8) || !op_addr_equal(&from, &c->gateway_addr[family]))
             continue;
@@ -3713,6 +3720,9 @@ static void read_udp_mapping(fastp2p_client *c, nat_probe *p, int family, uint64
                 p->mapped_port = (uint16_t)port;
                 op_addr_text(&mapped, p->mapped_ip, sizeof(p->mapped_ip));
                 p->last_rx = now;
+            } else {
+                p->sampled_at = now;
+                op_addr_text(&mapped, p->sample_ip[slot], sizeof(p->sample_ip[slot]));
             }
         }
         if (j)
@@ -3745,6 +3755,69 @@ static void read_udp_mapping(fastp2p_client *c, nat_probe *p, int family, uint64
             p->aux_fd[k] = -1;
         }
     }
+}
+
+/* The first port stays mute while others have answered: take the first of those for it. What
+ * is made of the samples goes by their order, so all move up. */
+static int mapping_probe_settle(nat_probe *p, uint64_t now, uint64_t deadline) {
+    if (p->mapped_port || !p->sampled_at ||
+        (now - p->sampled_at < 2 * UDP_MAPPING_SAMPLE_WAIT && now + UDP_MAPPING_SAMPLE_WAIT < deadline))
+        return 0;
+    int first = 1;
+    while (first < UDP_MAPPING_SAMPLES && !p->udp_ports[first])
+        ++first;
+    if (first == UDP_MAPPING_SAMPLES)
+        return 0;
+    p->mapped_port = p->udp_ports[first];
+    address_copy(p->mapped_ip, p->sample_ip[first]);
+    for (int i = 0; i < UDP_MAPPING_SAMPLES; ++i) {
+        int from = i + first;
+        bool any = from < UDP_MAPPING_SAMPLES;
+        p->udp_ports[i] = any ? p->udp_ports[from] : 0;
+        p->udp_ips[i] = any ? p->udp_ips[from] : 0;
+        p->udp_server_ms[i] = any ? p->udp_server_ms[from] : 0;
+    }
+    return 1;
+}
+static void mapping_probe_again(fastp2p_client *c, nat_probe *p, int family, uint64_t now) {
+    op_addr gateway = c->gateway_addr[family];
+    unsigned slot = ++p->turn % UDP_MAPPING_SAMPLES;
+    if (p->sample_udp_ports) { /* the first is the one to compare with */
+        op_addr_set_port(&gateway, UDP_MAPPING_PROBE_PORT);
+        send_mapping_probe(p, &gateway);
+    }
+    if (!p->sample_udp_ports || (slot && !p->udp_ports[slot])) {
+        op_addr_set_port(&gateway, (uint16_t)(UDP_MAPPING_PROBE_PORT + slot));
+        send_mapping_probe(p, &gateway);
+    }
+    p->last_rx = now;
+}
+/* The TCP probe got nowhere on the first port. Once more on the second, if there is time. */
+static int tcp_probe_elsewhere(fastp2p_client *c, int index, int family, uint64_t now, uint64_t deadline) {
+    nat_probe *p = &c->tunnels[index].probes[family];
+    if (p->turn || now + 300 * MS > deadline || !gateway_has(c, family))
+        return 0;
+    p->turn = 1;
+    uint16_t port = p->local_port;
+    probe_close(p);
+    p->fd = socket_bound(0, source_text(c, family), port, 1);
+    if (p->fd < 0)
+        p->fd = socket_bound_unique_tunnel_port(c, index, 0, source_text(c, family), 1);
+    if (p->fd < 0)
+        return 0;
+    op_addr gateway = c->gateway_addr[family];
+    op_addr_set_port(&gateway, UDP_MAPPING_PROBE_PORT + 1);
+    if (op_underlay_connect(p->fd, &gateway.u.sa, gateway.len) && errno != EINPROGRESS) {
+        probe_close(p);
+        return 0;
+    }
+    p->local_port = socket_port(p->fd);
+    p->response_len = 0;
+    p->last_rx = now;
+    p->state = PROBE_CONNECT;
+    emit(c, FASTP2P_EVENT_TUNNEL, c->tunnels[index].id, 0,
+         "TCP mapping probe: no answer on the first port of the gateway, trying the second");
+    return 1;
 }
 
 static int other_family_answered(const tunnel *t, int required) {
@@ -4041,9 +4114,20 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
             continue;
         }
         ++pending;
+        if ((p->state == PROBE_CONNECT || p->state == PROBE_READ) &&
+            now - p->last_rx >= (family == OP_FAM_V4 ? 1500 * MS : 600 * MS) &&
+            tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+            continue;
+        if (p->fd < 0) { /* there was no socket for it */
+            p->state = PROBE_FREE;
+            --pending;
+            continue;
+        }
         if (p->state == PROBE_CONNECT) {
             int rv = connect_ready(p->fd);
             if (rv < 0) {
+                if (tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+                    continue;
                 if (family == OP_FAM_V6 && probe_synth_gua_v6(c, t)) {
                     ++answered;
                     --pending;
@@ -4062,6 +4146,8 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                                         ? '4'
                                         : (c->gateway_tcp_probe_v2 || c->gateway_tcp_probe_v3 ? '2' : '1');
                 if (op_send(p->fd, &marker, 1, MSG_NOSIGNAL) != 1) {
+                    if (tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+                        continue;
                     if (required_family_failed(c, index, family, "TCP NAT marker failed"))
                         return -1;
                     probe_close(p);
@@ -4086,6 +4172,8 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
             } else if (n == 0) {
                 eof = 1;
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                if (tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+                    continue;
                 if (required_family_failed(c, index, family, "TCP NAT response failed"))
                     return -1;
                 probe_close(p);
@@ -4105,6 +4193,8 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                 int parsed = fp_tcp_echo_response_ext((uint8_t *)p->response, length, &mapped,
                                                       &obs_ttl);
                 if (parsed < 0) {
+                    if (tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+                        continue;
                     if (required_family_failed(c, index, family, "invalid TCP NAT response"))
                         return -1;
                     probe_close(p);
@@ -4127,6 +4217,8 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                 }
             }
             if (eof) {
+                if (tcp_probe_elsewhere(c, index, family, now, probe_deadline))
+                    continue;
                 if (required_family_failed(c, index, family, "TCP NAT response closed early"))
                     return -1;
                 probe_close(p);
@@ -4138,8 +4230,9 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         }
         if (p->state == PROBE_UDP) {
             read_udp_mapping(c, p, family, now);
+            int settled = mapping_probe_settle(p, now, probe_deadline);
             if (p->mapped_port &&
-                (!p->sample_udp_ports || (p->udp_ports[1] && p->udp_ports[2] && p->udp_ports[3]) ||
+                (!p->sample_udp_ports || settled || (p->udp_ports[1] && p->udp_ports[2] && p->udp_ports[3]) ||
                  now - p->last_rx >= UDP_MAPPING_SAMPLE_WAIT ||
                  now + UDP_MAPPING_SAMPLE_WAIT >= probe_deadline)) {
                 /* Keep PROBE_UDP pending without blocking other tunnels or
@@ -4163,10 +4256,7 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
             } else if (!p->mapped_port &&
                        now >= p->last_rx + (family == OP_FAM_V6 ? 120 * MS : 250 * MS) &&
                        gateway_has(c, family)) {
-                op_addr gw_peer = c->gateway_addr[family];
-                op_addr_set_port(&gw_peer, UDP_MAPPING_PROBE_PORT);
-                send_mapping_probe(p, &gw_peer);
-                p->last_rx = now;
+                mapping_probe_again(c, p, family, now);
             }
         }
     }
@@ -22866,13 +22956,13 @@ static void attach_port_telemetry(const fastp2p_client *c, json_object *j,
     if (need_udp) {
         if (nd->observed.len && c->gateway_addr[OP_FAM_V4].len) {
             if (nd->port)
-                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], 27180,
+                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], nd->ask,
                                  &nd->observed, nd->port, 0);
             if (nd->second)
-                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], 27181,
+                push_port_sample(arr, "U", nd->local_port, &c->gateway_addr[OP_FAM_V4], nd->compare,
                                  &nd->observed, nd->second, 0);
             if (nd->port2)
-                push_port_sample(arr, "U", nd->local_port2, &c->gateway_addr[OP_FAM_V4], 27180,
+                push_port_sample(arr, "U", nd->local_port2, &c->gateway_addr[OP_FAM_V4], nd->ask,
                                  &nd->observed, nd->port2, 0);
             if (nd->dep_port && nd->addr_dep == 0 && nd->dep_addr.len)
                 push_port_sample(arr, "U", nd->local_port, &nd->dep_addr, 0,
@@ -23250,13 +23340,13 @@ void fastp2p_client_drop_peer(fastp2p_client *c, const char *node) {
         if (c->tunnels[i].state && (!node || !strcmp(c->tunnels[i].peer, node)))
             close_tunnel(c, i, "no longer in the same account");
 }
-static int nat_discovery_open(fastp2p_client *c, int family);
+static int nat_discovery_open(fastp2p_client *c, int family, uint8_t mute);
 static int start_nat_discovery(fastp2p_client *c) {
     int probing = 0;
     for (int family = 0; family < OP_FAM_COUNT; ++family) {
         if (!family_wanted(c, family) || !gateway_has(c, family))
             continue;
-        probing += nat_discovery_open(c, family);
+        probing += nat_discovery_open(c, family, 0);
     }
     c->nat_settled = probing ? 0 : 1;
     return probing;
@@ -23587,13 +23677,32 @@ static uint64_t nat_discovery_patience(const fastp2p_client *c, int family) {
 static int setting_up(const tunnel *t) {
     return t->state != T_FREE && t->state != T_PROOF;
 }
-static int nat_discovery_open(fastp2p_client *c, int family) {
+/* A firewall may drop one port and pass the next. The lowest two that have not been mute. */
+static void nat_discovery_ports(nat_discovery *n) {
+    for (;;) {
+        unsigned found = 0;
+        uint16_t ports[2] = {0, 0};
+        for (unsigned i = 0; i < UDP_MAPPING_SAMPLES && found < 2u; ++i)
+            if (!(n->mute & (1u << i)))
+                ports[found++] = (uint16_t)(UDP_MAPPING_PROBE_PORT + i);
+        if (found == 2u) {
+            n->ask = ports[0];
+            n->compare = ports[1];
+            return;
+        }
+        n->mute = 0;
+    }
+}
+/* mute: ports to leave out. Whether they or the route were to blame is not known. */
+static int nat_discovery_open(fastp2p_client *c, int family, uint8_t mute) {
     nat_discovery *n = &c->nat[family];
     nat_discovery_close(n);
     n->shared = 0;
     n->route_tried = 0;
     n->phase = 0;
     n->retries = 0;
+    n->mute = mute;
+    nat_discovery_ports(n);
     n->dep_phase = 0;
     n->dep_attempt = 0;
     n->dep_port = 0;
@@ -23618,7 +23727,7 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
     n->phase = 1;
     n->deadline = mono() + nat_discovery_patience(c, family);
     op_addr peer = c->gateway_addr[family];
-    op_addr_set_port(&peer, 27180);
+    op_addr_set_port(&peer, n->ask);
     (void)udp_probe_packet(n->fd, &peer);
     return 1;
 }
@@ -23643,7 +23752,8 @@ static int nat_discovery_other_route(fastp2p_client *c, int family) {
     if (fp_peers_internet(c->peers, mono()))
         return 0;
     op_underlay_set_fallback(!now_system);
-    if (!nat_discovery_open(c, family)) {
+    uint8_t mute = n->mute;
+    if (!nat_discovery_open(c, family, mute)) {
         op_underlay_set_fallback(now_system);
         return 0;
     }
@@ -23854,7 +23964,7 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
             return 1;
         }
     }
-    uint16_t expected = n->phase == 3 ? 27180 : (uint16_t)(27179 + n->phase);
+    uint16_t expected = n->phase == 2 ? n->compare : n->ask;
     op_addr expect = c->gateway_addr[family];
     op_addr_set_port(&expect, expected);
     if (!op_address_equal(&from->u.sa, from->len, &expect.u.sa, expect.len) ||
@@ -23880,7 +23990,7 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
             n->phase = 2;
             n->deadline = now + 2 * NS;
             op_addr peer = c->gateway_addr[family];
-            op_addr_set_port(&peer, 27181);
+            op_addr_set_port(&peer, n->compare);
             udp_probe_packet(n->fd, &peer);
         } else if (n->phase == 2) {
             n->second = (uint16_t)port;
@@ -23918,7 +24028,7 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
                     n->phase = 3;
                     n->deadline = now + 2 * NS;
                     op_addr peer = c->gateway_addr[family];
-                    op_addr_set_port(&peer, 27180);
+                    op_addr_set_port(&peer, n->ask);
                     udp_probe_packet(n->fd2, &peer);
                 }
             }
@@ -24036,8 +24146,11 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
         return;
     }
     if (now > n->deadline) {
+        if (n->phase != 3) /* there it has answered before */
+            n->mute |= (uint8_t)(1u << ((n->phase == 2 ? n->compare : n->ask) - UDP_MAPPING_PROBE_PORT));
         if (n->retries < (n->phase == 1 && route_unproven(c, family) ? 1 : 2)) {
             ++n->retries;
+            nat_discovery_ports(n);
             if (!n->shared) {
                 nat_discovery_close(n);
                 n->fd = socket_bound(1, family == OP_FAM_V4 ? NULL : "::", 0, 0);
@@ -24050,7 +24163,7 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
                 n->local_port = socket_port(n->fd);
                 n->deadline = now + nat_discovery_patience(c, family);
                 op_addr peer = c->gateway_addr[family];
-                op_addr_set_port(&peer, 27180);
+                op_addr_set_port(&peer, n->ask);
                 udp_probe_packet(n->fd, &peer);
                 return;
             }
@@ -25527,7 +25640,7 @@ static int nat_remeasure(fastp2p_client *c) {
             c->nat[family].type = NAT_UNKNOWN;
             continue;
         }
-        nat_discovery_open(c, family);
+        nat_discovery_open(c, family, 0);
     }
     return 0;
 }
@@ -28072,6 +28185,27 @@ static void tick_update(fastp2p_client *c) {
     }
 }
 
+/* Waits for one of the sockets. If that fails, and it may fail at once every time, some time
+ * passes all the same: the loop around this would otherwise take a whole processor. */
+static int wait_for_events(fastp2p_client *c, struct curl_waitfd *fds, unsigned count, int wait_ms) {
+    int events = 0;
+    uint64_t start = mono();
+    CURLMcode error = curl_multi_poll(c->multi, fds, count, wait_ms, &events);
+    if (error == CURLM_OK)
+        return events;
+    if (start >= c->wait_failed_at) {
+        c->wait_failed_at = start + 60 * NS;
+        char note[160];
+        snprintf(note, sizeof(note), "waiting for the network failed: %s (%u sockets)",
+                 curl_multi_strerror(error), count);
+        emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, note);
+    }
+    uint64_t until = start + (uint64_t)(wait_ms < 10 ? wait_ms : 10) * MS, now = mono();
+    if (now < until)
+        op_sleep_ms((unsigned)((until - now + MS - 1) / MS));
+    return 0;
+}
+
 int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
 #ifndef _WIN32
     if (c && c->mobile.paused && !c->stepping && !c->in_callback) {
@@ -28510,14 +28644,14 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         }
         if (c->access_wait && count < POLL_EXTRA_CAP)
             count += c->access_wait(c->ip_port.user, extra + count, POLL_EXTRA_CAP - count);
-        int events;
         int poll_ms = (int)wait_ms;
 #if defined(_WIN32)
         int win_spin_subburst = (!poll_ms && subburst_sleep_ns > 0 && subburst_sleep_ns <= 1000000ull);
         if (!poll_ms && subburst_sleep_ns > 1000000ull)
             poll_ms = (int)(subburst_sleep_ns / 1000000ull);
 #endif
-        curl_multi_poll(c->multi, extra, count, poll_ms, &events);
+        int events = wait_for_events(c, extra, count, poll_ms);
+        (void)events;
         fp_forwards_ready(c->forwards, extra + forwards_at, forwards);
 #ifndef _WIN32
         if (c->mobile.wake_ready && extra[0].revents)
