@@ -6,6 +6,7 @@
 #include "client.c"
 #include "keys.h"
 #include <assert.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <time.h>
 
@@ -377,6 +378,32 @@ static void test_mixed_tcp_mapping(void) {
     json_object_put(j);
     fp_tcp_punch_sample_free(s);
     free(c);
+}
+
+/* A socket that may share its port must not be given one in use. By chance alone some of
+ * these would be, on Linux. */
+static void test_unshared_ports(void) {
+    static op_socket fds[600];
+    static bool used[65536];
+    unsigned n = 0;
+    struct rlimit files;
+    if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 1024 && files.rlim_max >= 1024) {
+        files.rlim_cur = 1024;
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
+    for (; n < 600; ++n) {
+        fds[n] = socket_bound(1, "127.0.0.1", 0, BIND_REUSE_PORT);
+        assert(fds[n] >= 0);
+        uint16_t port = socket_port(fds[n]);
+        assert(port && !used[port]);
+        used[port] = true;
+    }
+    /* One that is asked for by its number can still be shared. */
+    op_socket second = socket_bound(1, "127.0.0.1", socket_port(fds[0]), BIND_REUSE_PORT);
+    assert(second >= 0);
+    op_close(second);
+    while (n)
+        op_close(fds[--n]);
 }
 
 static void test_mixed_tcp_connect(void) {
@@ -1039,6 +1066,7 @@ static void test_opening_ttl(void) {
 }
 int main(void) {
     test_opening_ttl();
+    test_unshared_ports();
     test_private_proof();
     test_tcp_listener();
     test_peer_presence();

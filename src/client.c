@@ -1720,6 +1720,20 @@ static int resolve_any(const char *host, uint16_t port, op_addr *out) {
     return resolve_any_families(host, port, 0, out, NULL) ? 0 : -1;
 }
 enum { BIND_DEFAULT, BIND_REUSE_PORT, BIND_PEER_LISTENER };
+/* A UDP port that no socket on this computer uses. Asked for any port, Linux may give a socket that
+ * can share one a port that is taken, and then two processes get each other's packets. */
+static uint16_t unused_udp_port(const op_addr *a) {
+    op_addr bound;
+    op_socket fd = op_socket_open(op_addr_family(a), SOCK_DGRAM, 0);
+    if (fd < 0)
+        return 0;
+    int one = 1;
+    if (op_addr_family(a) == AF_INET6)
+        op_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    uint16_t port = op_bind(fd, &a->u.sa, a->len) || op_addr_socketname(fd, &bound) ? 0 : op_addr_port(&bound);
+    op_close(fd);
+    return port;
+}
 static op_socket socket_bound_addr(int udp, const op_addr *a, uint16_t port, int reuse) {
     op_addr bind_to;
     memset(&bind_to, 0, sizeof(bind_to));
@@ -1730,6 +1744,8 @@ static op_socket socket_bound_addr(int udp, const op_addr *a, uint16_t port, int
     }
     bind_to = *a;
     op_addr_set_port(&bind_to, port);
+    if (udp && !port && reuse == BIND_REUSE_PORT)
+        op_addr_set_port(&bind_to, unused_udp_port(&bind_to));
     op_socket fd = op_socket_open(op_addr_family(&bind_to), (udp ? SOCK_DGRAM : SOCK_STREAM), 0);
     if (fd < 0)
         return -1;
